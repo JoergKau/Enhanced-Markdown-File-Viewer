@@ -1,7 +1,7 @@
 # 🚀 MD-Viewer
 
 ---
-> A native Markdown editor and viewer for **macOS on Apple Silicon** and **Linux**, written in Rust with **egui/eframe** (**wgpu** → Metal/Vulkan), **winit** and **pulldown-cmark**.
+> A native Markdown editor and viewer for **macOS on Apple Silicon**, **Linux** and **Windows**, written in Rust with **egui/eframe** (**wgpu** → Metal/Vulkan/DX12), **winit** and **pulldown-cmark**.
 
 ## Markdown
 
@@ -33,37 +33,42 @@
 > [!TIP] Files
 > - Native open, save and save-as dialogs; drag & drop. On macOS Finder
 >   double-click and **Open With** work on cold start and for a running
->   instance; on Linux the `.desktop` entry registers MD-Viewer for Markdown.
+>   instance; on Linux the `.desktop` entry registers MD-Viewer for Markdown;
+>   on Windows the per-user install adds an **Open with MD-Viewer** entry for
+>   `.md`, `.markdown` and `.mdown`.
 > - Close confirmation with **Save / Don't Save / Cancel**; closing the window
 >   saves all dirty tabs.
 > - `start-up.md` is loaded at launch as an untitled document; its relative
->   images resolve against its folder. Deleting it starts an empty document.
+>   images resolve against its folder. On Windows the copy next to
+>   `MD-Viewer.exe` is used. Deleting it starts an empty document.
 
 > [!IMPORTANT] PDF export
 > - One-click **Export PDF** (Cmd/Ctrl+E) with a native save dialog.
 > - A4 pagination, running footer, selectable text, clickable links, embedded
 >   images, styled code/tables/callouts, typeset math and Mermaid diagrams.
 > - Uses the mandatory **WeasyPrint** CLI (`brew install weasyprint` on macOS,
->   `sudo apt install weasyprint` on Linux) — no fallback writer. When it is
->   missing, the button is greyed out and an onboarding dialog offers the
->   install command and a re-check.
+>   `sudo apt install weasyprint` on Linux, the Windows build from
+>   weasyprint.org or `pip install weasyprint` on Windows) — no fallback
+>   writer. When it is missing, the button is greyed out and an onboarding
+>   dialog offers the install command and a re-check.
 > - **Print** (Cmd/Ctrl+P) exports a temporary PDF and shows the native macOS
->   print dialog, or opens it with the Linux desktop PDF viewer.
+>   print dialog, or opens it with the default PDF viewer on Linux and Windows.
 > - PDF output follows GFM; preview-only extensions are printed as source.
 
 > [!WARNING] User interface
 > - Permanent **dark** slate/charcoal theme plus a warm **Paper** light theme.
-> - SF Pro/SF Mono on macOS, Ubuntu Sans/Ubuntu Sans Mono on Linux; no font
->   picker.
+> - SF Pro/SF Mono on macOS, Ubuntu Sans/Ubuntu Sans Mono on Linux, Segoe
+>   UI/Consolas on Windows; no font picker.
 > - Native app icon, About panel with a clickable project link, status toasts.
 > - Keyboard shortcuts: <kbd>Cmd/Ctrl+O</kbd>, <kbd>+S</kbd>,
 >   <kbd>+Shift+S</kbd>, <kbd>+E</kbd>, <kbd>+W</kbd>, <kbd>+P</kbd>,
 >   <kbd>+/−/0</kbd>, <kbd>+X/C/V</kbd>, <kbd>+A</kbd>.
 
 > [!NOTE] Technical
-> - Rust 2024 · eframe/egui 0.37 · wgpu (Metal/Vulkan) · winit 0.30 ·
->   pulldown-cmark 0.13 · arm64 macOS 11+ and Linux x86_64.
-> - 203 unit/integration tests plus an ignored deep render pass; zero build,
->   clippy and rustfmt warnings.
+> - Rust 2024 · eframe/egui 0.37 · wgpu (Metal/Vulkan/DX12) · winit 0.30 ·
+>   pulldown-cmark 0.13 · arm64 macOS 11+, Linux x86_64 and Windows 10/11 x64.
+> - 204 unit/integration tests on macOS (201 on Linux and Windows) plus an
+>   ignored deep render pass; zero build, clippy and rustfmt warnings.
 > - `.app` packaging with signing/notarization on macOS; user-local
->   `~/.local` desktop integration on Linux.
+>   `~/.local` desktop integration on Linux; per-user Start Menu and file
+>   association install on Windows.

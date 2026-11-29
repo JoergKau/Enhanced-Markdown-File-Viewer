@@ -1,8 +1,8 @@
 # MD-Viewer
 
-A native Markdown editor and viewer for **macOS (Apple Silicon)** and
-**Linux** — written in Rust with **egui/eframe** (wgpu → Metal/Vulkan),
-**winit** and **pulldown-cmark**.
+A native Markdown editor and viewer for **macOS (Apple Silicon)**, **Linux**
+and **Windows** — written in Rust with **egui/eframe** (wgpu →
+Metal/Vulkan/DX12), **winit** and **pulldown-cmark**.
 
 Read the rendered document, switch the whole window into a centered
 live-styled Markdown editor, and export the document as a PDF. The editor and
@@ -12,7 +12,7 @@ writer), so it has to be installed once; the app shows an onboarding dialog
 with the exact command for the current platform.
 
 ![Rust](https://img.shields.io/badge/Rust-2024-000?logo=rust)
-![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Linux-lightgrey)
+![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Linux%20%7C%20Windows-lightgrey)
 ![PDF export](https://img.shields.io/badge/PDF%20export-WeasyPrint-orange)
 
 ---
@@ -32,9 +32,11 @@ with the exact command for the current platform.
 - **Print-quality PDF** — A4, running footer, clickable links, images, math and
   Mermaid via WeasyPrint.
 - **Native UI per platform** — dark and Paper themes, SF Pro/SF Mono on macOS,
-  Ubuntu Sans/Ubuntu Sans Mono on Linux, tabs, drag & drop and native dialogs.
-- **Fast & self-contained** — Metal/Vulkan-accelerated rendering, virtualized
-  large documents, GPU-texture-capped images and formulas, no browser engine.
+  Ubuntu Sans/Ubuntu Sans Mono on Linux, Segoe UI/Consolas on Windows, tabs,
+  drag & drop and native dialogs.
+- **Fast & self-contained** — Metal/Vulkan/DX12-accelerated rendering,
+  virtualized large documents, GPU-texture-capped images and formulas, no
+  browser engine.
 
 See [feature-list.md](feature-list.md) for a concise feature overview and the
 technical characteristics.
@@ -89,25 +91,74 @@ Verify the download:
 sha256sum -c md-viewer-<version>-linux.tar.gz.sha256
 ```
 
+### Windows
+
+The Windows archive is `md-viewer-<version>-windows-x64.zip` (arm64 builds use
+`-windows-arm64`). It is a portable, per-user install (no administrator
+rights, no system directories).
+
+1. Download and unzip `md-viewer-<version>-windows-x64.zip`.
+2. In the unpacked folder, run the installer:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
+   ```
+
+   It copies the app to `%LOCALAPPDATA%\Programs\MD-Viewer`, adds a **Start
+   Menu** shortcut and registers a per-user **Open with MD-Viewer** entry for
+   `.md`, `.markdown` and `.mdown`.
+3. Windows SmartScreen may warn because the release is not code-signed: click
+   **More info → Run anyway**. (The PowerShell script itself may need
+   `-ExecutionPolicy Bypass`, as shown above.)
+4. To make MD-Viewer the default, right-click a Markdown file → **Open with** →
+   **Choose another app** → **MD-Viewer** (or pick it under **Settings → Apps →
+   Default apps**). Windows does not allow installers to force the default
+   silently.
+5. PDF export only: install WeasyPrint. The easiest way is the stand-alone
+   `weasyprint.exe` from [weasyprint.org](https://weasyprint.org/); put it on
+   `PATH` or in `%LOCALAPPDATA%\Programs\weasyprint\`. Alternatively use
+   `pip install weasyprint` with Python 3.10+ and the Pango libraries (see the
+   [WeasyPrint Windows guide](https://doc.courtbouillon.org/weasyprint/stable/first_steps.html)).
+   MD-Viewer shows an onboarding dialog at launch with a **Check again**
+   button. The editor and preview work without WeasyPrint.
+
+Verify the download (PowerShell):
+
+```powershell
+Get-FileHash .\md-viewer-<version>-windows-x64.zip -Algorithm SHA256
+```
+
+and compare it with the `.sha256` file next to the archive (the file uses the
+standard `sha256sum` format, so `sha256sum -c` also works in Git Bash/WSL).
+
+Uninstall with the script from the unpacked archive, or re-run
+`build_windows.ps1 -Uninstall` from a checkout:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install_windows.ps1 -Uninstall
+```
+
 ---
 
 ## Requirements
 
-| Requirement | macOS | Linux |
-| --- | --- | --- |
-| OS | macOS 11 (Big Sur) or newer, Apple Silicon (arm64) | Ubuntu 22.04 or newer (or any Linux with Vulkan/X11/Wayland) |
-| Rust | Stable toolchain via [rustup](https://rustup.rs) | Stable toolchain via [rustup](https://rustup.rs) |
-| Build tools | Xcode Command Line Tools (`xcode-select --install`) | `sudo apt install build-essential pkg-config` |
-| PDF export | WeasyPrint: `brew install weasyprint` | WeasyPrint: `sudo apt install weasyprint` (or `pip install weasyprint`) |
-| Printing | Native print dialog (PDFKit, built in) | `xdg-utils` for **Print** (`xdg-open`) |
+| Requirement | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| OS | macOS 11 (Big Sur) or newer, Apple Silicon (arm64) | Ubuntu 22.04 or newer (or any Linux with Vulkan/X11/Wayland) | Windows 10 1803+ or Windows 11 (x64) |
+| Rust | Stable toolchain via [rustup](https://rustup.rs) | Stable toolchain via [rustup](https://rustup.rs) | Stable toolchain via [rustup](https://rustup.rs) |
+| Build tools | Xcode Command Line Tools (`xcode-select --install`) | `sudo apt install build-essential pkg-config` | MSVC build tools (installed by the rustup MSVC toolchain) |
+| PDF export | WeasyPrint: `brew install weasyprint` | WeasyPrint: `sudo apt install weasyprint` (or `pip install weasyprint`) | WeasyPrint: stand-alone `weasyprint.exe` from weasyprint.org, or `pip install weasyprint` |
+| Printing | Native print dialog (PDFKit, built in) | `xdg-utils` for **Print** (`xdg-open`) | Default PDF viewer (`ShellExecuteW`, built in) |
 
 No extra packages are needed for the editor and preview. All Rust dependencies
 are pure-Rust crates fetched by Cargo. Remote images are downloaded with
-`curl`, which ships with macOS and every Ubuntu installation.
+`curl`, which ships with macOS, Ubuntu and Windows 10 1803+.
 
 On Linux, the Vulkan runtime (`mesa-vulkan-drivers`, installed by default on
 Ubuntu desktops) serves as the wgpu backend; the window runs on X11 or Wayland,
-whichever the session uses. On macOS, wgpu uses Metal.
+whichever the session uses. On macOS, wgpu uses Metal. On Windows, wgpu uses
+DX12 by default; set `WGPU_BACKEND=vulkan` (or `gl`) to override the choice on
+machines without a usable DX12 driver.
 
 Verify your toolchain:
 
@@ -127,9 +178,10 @@ cargo run --release
 ```
 
 The first build compiles the full wgpu/egui stack and can take a few minutes.
-Subsequent builds are incremental. The same checkout builds on macOS and Linux;
-the platform-specific dependencies (Objective-C glue for macOS, X11/Wayland
-features for Linux) are selected by Cargo.
+Subsequent builds are incremental. The same checkout builds on macOS, Linux and
+Windows; the platform-specific dependencies (Objective-C glue for macOS,
+X11/Wayland features for Linux, the Shell API for Windows) are selected by
+Cargo.
 
 For development (faster compile, debug assertions):
 
@@ -155,6 +207,12 @@ not compiled into the binary. Candidates, in order:
   (default `~/.local/share/md-viewer/start-up.md`)
 - **`cargo run`:** `start-up.md` in the current working directory
 
+**Windows**
+
+- **Installed/portable app:** `start-up.md` next to `MD-Viewer.exe`
+- **Fallback:** `%APPDATA%\md-viewer\start-up.md`
+- **`cargo run`:** `start-up.md` in the current working directory
+
 It is opened as an untitled document, so edits require **Save As…** and never
 modify the shipped file. Relative images and links resolve against the file's
 own folder. If the file is missing or unreadable, the app starts with an empty
@@ -170,7 +228,7 @@ document — deleting `start-up.md` is always safe.
 cargo build
 ```
 
-Binary: `target/debug/md_viewer`
+Binary: `target/debug/md_viewer` (Windows: `target\debug\md_viewer.exe`)
 
 ### Release build (recommended)
 
@@ -178,7 +236,9 @@ Binary: `target/debug/md_viewer`
 cargo build --release
 ```
 
-Binary: `target/release/md_viewer` (the installed Linux name is `md-viewer`).
+Binary: `target/release/md_viewer` (Windows:
+`target\release\md_viewer.exe`; the installed names are `md-viewer` and
+`MD-Viewer.exe`).
 
 The release build runs with thin LTO and stripped symbols
 (`[profile.release]` in `Cargo.toml`).
@@ -191,11 +251,12 @@ The release build runs with thin LTO and stripped symbols
 ./build.sh                 # build the release binary for this platform
 ./build.sh --install       # install for the current user
 ./build.sh --package       # create a distributable archive under dist/
-./build.sh --uninstall     # Linux only: remove the user-local install
+./build.sh --uninstall     # Linux/Windows: remove the user-local install
 ```
 
-The scripts remain directly runnable: `./build_app.sh` (macOS) and
-`./build_linux.sh` (Linux).
+The scripts remain directly runnable: `./build_app.sh` (macOS),
+`./build_linux.sh` (Linux) and `.\build_windows.ps1` (Windows PowerShell). In
+Git Bash on Windows, `./build.sh` translates the options and calls PowerShell.
 
 #### macOS `.app` bundle
 
@@ -290,6 +351,40 @@ that id with the app (`ViewportBuilder::with_app_id("md-viewer")` in
 `main.rs`, matching the X11 `WM_CLASS` derived from the binary name), so the
 window manager can associate the running window with the launcher icon.
 
+#### Windows per-user install
+
+`build_windows.ps1` builds the release binary and installs it for the current
+user (no administrator rights):
+
+```powershell
+.\build_windows.ps1                 # build target\release\md_viewer.exe
+.\build_windows.ps1 -Install        # + %LOCALAPPDATA%\Programs\MD-Viewer,
+                                    #   Start Menu shortcut, md-viewer.ico,
+                                    #   start-up.md, per-user file association
+.\build_windows.ps1 -Package        # + dist/md-viewer-<version>-windows-<arch>.zip (+ .sha256)
+.\build_windows.ps1 -Uninstall      # remove everything -Install placed
+```
+
+The install step uses `install_windows.ps1`, which is also shipped in the
+release archive. It can be run from the unpacked archive or directly from a
+source checkout after `cargo build --release` (it then installs
+`target\release\md_viewer.exe` and `assets\md-viewer.ico`). It registers the
+ProgId `MDViewer.Markdown` under
+`HKCU\Software\Classes` and adds MD-Viewer to the **Open with** menu for
+`.md`, `.markdown` and `.mdown` (and to **Settings → Apps → Default apps**
+through `HKCU\Software\RegisteredApplications`). It never forces the default
+association; Windows requires the user to choose it. The script notifies
+Explorer with `SHChangeNotify`, so the new entry appears without a logoff.
+
+`assets/md-viewer.ico` is the multi-size icon (16–256 px) used by the Start
+Menu shortcut and the document association. The running window/taskbar icon is
+the PNG master passed to `ViewportBuilder::with_icon`, as on the other
+platforms.
+
+The release build sets the Windows GUI subsystem, so launching
+`MD-Viewer.exe` does not leave a console window open. Use
+`MD_VIEWER_LOG_FILE` to capture logs (see Troubleshooting).
+
 ### Tests and lints
 
 ```bash
@@ -297,23 +392,27 @@ cargo test
 cargo clippy --all-targets
 ```
 
-All tests must pass and there should be zero warnings. The 203 tests cover the
-parser (including HTML block conversion and the extended compatibility
-corpus), the print-HTML renderer (preprocessors, sanitizer, template,
-math/Mermaid image embedding, escape/base64 helpers), the WeasyPrint runner
-(missing/failing binary handling and a real end-to-end export when WeasyPrint
-is installed), the dark/Paper palettes, the tab state machine, encoding
-detection, bidi reordering, link resolution, preview virtualization and
-per-tab scroll restore, Pandoc/MkDocs/Obsidian extension parsing, front matter
-formats, media/SVG handling, texture limits, picture-viewer logic and
-magnification.
+All tests must pass and there should be zero warnings. The test suite (204
+tests on macOS, 201 on Linux and Windows) covers the parser (including HTML
+block conversion and the extended compatibility corpus), the print-HTML
+renderer (preprocessors, sanitizer, template, math/Mermaid image embedding,
+escape/base64 helpers), the WeasyPrint runner (missing/failing binary handling
+and a real end-to-end export when WeasyPrint is installed), the dark/Paper
+palettes, the tab state machine, encoding detection, bidi reordering, link
+resolution, preview virtualization and per-tab scroll restore,
+Pandoc/MkDocs/Obsidian extension parsing, front matter formats, media/SVG
+handling, texture limits, picture-viewer logic and magnification.
 
-The platform-specific code is checked on both targets:
+The platform-specific code is checked on both other targets:
 
 ```bash
 cargo check --target x86_64-unknown-linux-gnu
 cargo clippy --target x86_64-unknown-linux-gnu --all-targets
+cargo check --target x86_64-pc-windows-msvc
 ```
+
+On Windows, `cargo test` and `cargo clippy --all-targets` run the same suite;
+the failing-WeasyPrint tests use `find.exe` instead of `/usr/bin/false`.
 
 Two regression guards keep feature coverage complete:
 
@@ -340,8 +439,9 @@ The shipped files:
 | File | Purpose |
 | --- | --- |
 | `assets/AppIcon.icns` | macOS bundle icon, picked up by `build_app.sh` |
-| `assets/AppIcon-1024.png` | 1024×1024 master, embedded for the runtime window/Dock icon |
+| `assets/AppIcon-1024.png` | 1024×1024 master, embedded for the runtime window/Dock/taskbar icon |
 | `assets/md-viewer-512.png` / `assets/md-viewer-256.png` | Linux hicolor theme icons, installed by `build_linux.sh --install` |
+| `assets/md-viewer.ico` | Windows multi-size icon (16–256 px) for the Start Menu shortcut and file association |
 
 The design is a dark-slate squircle (`#0C1015`–`#2B3644`) with the blue accent
 (`#0A84FF`) and the motif of a Markdown page with a folded corner carrying the
@@ -351,7 +451,13 @@ a 1024×1024 canvas).
 The 1024 px master is embedded in the binary and passed to
 `ViewportBuilder::with_icon`. On macOS this is required because eframe
 otherwise installs the egui logo as the **runtime** app icon, which is what the
-Dock and minimized window use; on Linux it supplies the taskbar/GNOME icon.
+Dock and minimized window use; on Linux and Windows it supplies the
+taskbar/window icon (the `.desktop` entry / Start Menu shortcut supplies the
+launcher icon separately).
+
+`assets/md-viewer.ico` is generated from the same 1024 px master (16, 24, 32,
+48, 64, 128 and 256 px, PNG-compressed entries); re-run the generation step
+whenever the artwork changes.
 
 To regenerate the `.icns` after editing the master:
 
@@ -375,18 +481,18 @@ iconutil -c icns AppIcon.iconset -o AppIcon.icns
 
 ## Usage
 
-On macOS use ⌘ where Linux uses Ctrl.
+On macOS use ⌘ where Linux and Windows use Ctrl.
 
 | Action | How |
 | --- | --- |
-| Open a file | Toolbar **Open**, Cmd/Ctrl+O, drag & drop, Finder **Open With** (macOS) or the file manager's *Open with MD-Viewer* (Linux) — opens in a new tab |
+| Open a file | Toolbar **Open**, Cmd/Ctrl+O, drag & drop, Finder **Open With** (macOS), the file manager's *Open with MD-Viewer* (Linux) or Explorer's **Open with** (Windows) — opens in a new tab |
 | Switch tabs | Click a tab, or re-open a file to jump to its existing tab (the tab strip appears with 2+ documents) |
 | Close tab | Tab **×** button, middle-click, or Cmd/Ctrl+W (prompts to save when dirty; closing down to one tab hides the strip) |
 | Follow a local link | Click `[text](other.md)` or `[[Note]]` — opens in a tab (fragments are not scrolled to yet) |
 | Save | Toolbar **Save**, Cmd/Ctrl+S |
 | Save as | Cmd/Ctrl+Shift+S |
 | Export PDF | Toolbar **Export PDF**, Cmd/Ctrl+E. Without WeasyPrint the button is greyed out and opens the setup dialog; the rest of the app works normally |
-| Print | Toolbar **Print**, Cmd/Ctrl+P — exports a temporary PDF and shows the native macOS print dialog, or opens it in the desktop PDF viewer on Linux |
+| Print | Toolbar **Print**, Cmd/Ctrl+P — exports a temporary PDF and shows the native macOS print dialog, or opens it in the default PDF viewer on Linux and Windows |
 | Find & replace | Toolbar **Find**, Cmd/Ctrl+F; Cmd/Ctrl+G / Cmd/Ctrl+Shift+G next/previous, Esc closes |
 | Outline | Toolbar **Outline**, Cmd/Ctrl+Shift+O — click a heading to jump to that section |
 | Toggle dark / Paper theme | Toolbar sun/moon button at the right (sun = dark active, moon = Paper active) |
@@ -409,6 +515,8 @@ MD-Viewer/
 ├── build.sh                    # platform dispatcher
 ├── build_app.sh                # macOS .app bundle, signing, notarization
 ├── build_linux.sh              # Linux ~/.local install and tar packaging
+├── build_windows.ps1           # Windows per-user install and zip packaging
+├── install_windows.ps1         # PowerShell installer shipped in the zip
 ├── README.md
 ├── LICENSE                     # MIT
 ├── feature-list.md             # concise feature overview
@@ -417,7 +525,8 @@ MD-Viewer/
 │   ├── AppIcon.icns            # macOS bundle icon
 │   ├── AppIcon-1024.png        # master, embedded for the runtime icon
 │   ├── md-viewer-512.png       # Linux hicolor theme icon
-│   └── md-viewer-256.png       # Linux hicolor theme icon
+│   ├── md-viewer-256.png       # Linux hicolor theme icon
+│   └── md-viewer.ico           # Windows shortcut/file-association icon
 └── src/
     ├── main.rs                 # entry point, window + wgpu setup, platform hooks
     ├── parser.rs               # Markdown → Document model
@@ -425,6 +534,7 @@ MD-Viewer/
     ├── ui.rs                   # egui app: theme, panels, preview, highlighting
     ├── html_export.rs          # Markdown → sanitized print HTML
     ├── export.rs               # PDF export: mandatory WeasyPrint runner
+    ├── system.rs               # open local files / print PDF with the OS handler
     ├── macos_open.rs           # Finder "Open With" Apple Events (macOS)
     ├── macos_about.rs          # About panel credits (macOS)
     ├── macos_print.rs          # native print dialog via PDFKit (macOS)
@@ -477,13 +587,14 @@ there is no fallback writer.
 
 ### Platform integration
 
-| Feature | macOS | Linux |
-| --- | --- | --- |
-| Open files from the OS | Swizzled `NSApplication` delegate receives Finder open events (cold start and running instance) | Command-line argument from the `.desktop` `Exec=%f` |
-| About | Native About panel with clickable project link + in-app **ⓘ** panel | In-app **ⓘ** panel |
-| Print | Native print dialog (PDFKit) | Exports a temporary PDF and opens it with `xdg-open` |
-| Fonts | SF Pro, SF Mono, Helvetica Neue fallback | Ubuntu Sans, Ubuntu Sans Mono, Noto/DejaVu fallbacks |
-| GPU backend | wgpu → Metal | wgpu → Vulkan |
+| Feature | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Open files from the OS | Swizzled `NSApplication` delegate receives Finder open events (cold start and running instance) | Command-line argument from the `.desktop` `Exec=%f` | Command-line argument from the registered `shell\open\command` (`"%1"`) |
+| About | Native About panel with clickable project link + in-app **ⓘ** panel | In-app **ⓘ** panel | In-app **ⓘ** panel |
+| Print | Native print dialog (PDFKit) | Exports a temporary PDF and opens it with `xdg-open` | Exports a temporary PDF and opens it with `ShellExecuteW` (default viewer) |
+| Local non-Markdown links | `open` | `xdg-open` | `ShellExecuteW` |
+| Fonts | SF Pro, SF Mono, Helvetica Neue fallback | Ubuntu Sans, Ubuntu Sans Mono, Noto/DejaVu fallbacks | Segoe UI, Consolas, Arial fallback, Windows CJK/Indic/Thai fallbacks |
+| GPU backend | wgpu → Metal | wgpu → Vulkan | wgpu → DX12 (Vulkan/GL via `WGPU_BACKEND`) |
 
 ---
 
@@ -504,9 +615,10 @@ there is no fallback writer.
 | `tl` | 0.7 | Small HTML parser for converting safe raw HTML blocks |
 | `ammonia` | 4 | HTML sanitizer for the print pipeline |
 | `regex` | 1 | Print preprocessors (math, emoji, wiki-links, callouts) |
-| `rfd` | 0.16 | Native file dialogs (GTK portal on Linux, AppKit on macOS) |
+| `rfd` | 0.16 | Native file dialogs (GTK portal on Linux, AppKit on macOS, IFileDialog on Windows) |
 | `winit` | 0.30 | Windowing/event loop |
 | `objc2`, `objc2-app-kit`, `objc2-pdf-kit`, `objc2-foundation` | 0.3–0.6 | macOS Finder open events, About panel and PDFKit printing |
+| `windows-sys` | 0.61 | `ShellExecuteW` for opening local files and the print-preview PDF on Windows |
 | `env_logger`, `log` | 0.11 / 0.4 | Logging (`RUST_LOG=debug`) |
 
 PDF export uses the WeasyPrint CLI as its single conversion step (an external
@@ -536,9 +648,19 @@ bundled):
   automatically when installed, so multi-script documents render in the
   preview and the editor.
 
-The print HTML (PDF export) uses a cross-platform CSS font stack (SF Pro/Ubuntu
-Sans/SF Mono/Ubuntu Sans Mono with generic fallbacks), which WeasyPrint
-resolves via the system font configuration.
+**Windows**
+
+- **Body text:** Segoe UI (regular/bold/italic/bold-italic), falling back to
+  Arial when a cut is missing.
+- **Code:** Consolas, else Courier New.
+- **Script fallbacks:** Microsoft YaHei (Simplified Chinese), Microsoft
+  JhengHei (Traditional Chinese), Yu Gothic (Japanese), Malgun Gothic
+  (Korean), Nirmala UI (Indic scripts), Tahoma (Arabic/Hebrew) and Leelawadee
+  UI (Thai/Lao) are added automatically when installed.
+
+The print HTML (PDF export) uses a cross-platform CSS font stack (SF
+Pro/Segoe UI/Ubuntu Sans/SF Mono/Consolas/Ubuntu Sans Mono with generic
+fallbacks), which WeasyPrint resolves via the system font configuration.
 
 ---
 
@@ -554,9 +676,12 @@ which weasyprint
 weasyprint --version
 ```
 
-Install it with `brew install weasyprint` (macOS) or
-`sudo apt install weasyprint` (Linux). The app checks `PATH` plus the platform
-fallback locations at export time.
+On Windows use `where.exe weasyprint` (or `Get-Command weasyprint`) and
+`weasyprint.exe --version`. Install it with `brew install weasyprint` (macOS),
+`sudo apt install weasyprint` (Linux) or the stand-alone Windows executable
+from weasyprint.org (or `pip install weasyprint`). The app checks `PATH` plus
+the platform fallback locations at export time; on Windows it also scans the
+usual Python `Scripts` folders and `%LOCALAPPDATA%\Programs\weasyprint\`.
 
 **PDF export fails with a WeasyPrint error**
 
@@ -578,6 +703,11 @@ Vulkan driver is lavapipe (software rendering) the app still runs, just slower;
 the packages `mesa-vulkan-drivers` (default) or a vendor driver provide hardware
 acceleration. Check with `vulkaninfo --summary` (package `vulkan-tools`).
 
+On Windows, wgpu uses DX12. If the window cannot be created (driver or adapter
+problem), set `WGPU_BACKEND=vulkan` (or `gl`) in the environment before
+starting MD-Viewer; the event log and `MD_VIEWER_LOG_FILE` capture the adapter
+selection at `RUST_LOG=info`.
+
 **Remote images do not load**
 
 Remote images are fetched with `curl`, so they honour the system proxy/VPN
@@ -587,7 +717,9 @@ configuration. Make sure the image URL is reachable from a terminal:
 curl -I "https://img.shields.io/badge/Rust-2024-000?logo=rust"
 ```
 
-Failed images are shown with a framed placeholder explaining the likely cause.
+Windows 10 1803+ ships `curl.exe` in `C:\Windows\System32`; the app probes that
+path when a GUI launch has a reduced `PATH`. Failed images are shown with a
+framed placeholder explaining the likely cause.
 
 **Build is slow the first time**
 
@@ -603,13 +735,35 @@ xdg-mime default md-viewer.desktop text/markdown
 update-desktop-database ~/.local/share/applications
 ```
 
-**Debugging when launched from the desktop menu / Finder**
+**Windows: MD-Viewer does not appear under "Open with"**
+
+Re-run the installer, which rewrites the per-user registry entries and notifies
+Explorer:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
+```
+
+If Explorer still shows a stale list, sign out and back in (or restart
+`explorer.exe`). Windows deliberately requires the user to pick the default
+app; installers cannot set it silently.
+
+**Debugging when launched from the desktop menu / Finder / Start Menu**
 
 Menu-launched apps have no visible stderr. Redirect the log to a file:
 
 ```bash
 MD_VIEWER_LOG_FILE=/tmp/md-viewer.log RUST_LOG=info md-viewer /path/to/document.md
 # inspect /tmp/md-viewer.log
+```
+
+Windows PowerShell equivalent:
+
+```powershell
+$env:MD_VIEWER_LOG_FILE = "$env:TEMP\md-viewer.log"
+$env:RUST_LOG = "info"
+& "$env:LOCALAPPDATA\Programs\MD-Viewer\MD-Viewer.exe" "C:\docs\notes.md"
+Get-Content "$env:TEMP\md-viewer.log" -Wait
 ```
 
 On Linux, log into a running desktop session with `journalctl --user -xe`.

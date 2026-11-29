@@ -1,10 +1,12 @@
-//! # MD-Viewer — native Markdown editor & viewer for macOS and Linux
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+//! # MD-Viewer — native Markdown editor & viewer for macOS, Linux and Windows
 //!
 //! A lean desktop application written in Rust with a live preview and PDF
 //! export. The binary itself is self-contained, but PDF export depends on
 //! one external tool: the WeasyPrint CLI (`brew install weasyprint` on macOS,
-//! `sudo apt install weasyprint` on Ubuntu). It is mandatory, with no fallback
-//! writer.
+//! `sudo apt install weasyprint` on Ubuntu, the Windows executable from
+//! weasyprint.org). It is mandatory, with no fallback writer.
 //!
 //! ## Architecture at a glance
 //!
@@ -30,6 +32,8 @@
 //! * [`export`] invokes the `weasyprint` CLI on that HTML and writes the PDF
 //!   only on success; a missing or failing WeasyPrint is reported as an error.
 //! * [`encoding`] decodes UTF-8/UTF-16/legacy files before parsing.
+//! * [`system`] opens local files and the print-preview PDF with the desktop's
+//!   default handler (`open`, `xdg-open` or `ShellExecuteW`).
 //! * `macos_open` integrates the Finder "Open With" Apple Events (macOS).
 //! * `macos_about` adds the project credits to the standard About panel
 //!   (macOS).
@@ -49,9 +53,10 @@
 //! ## Rendering stack
 //!
 //! `eframe` opens a `winit` window and paints through `egui` using the **wgpu**
-//! backend, which uses Metal on macOS and Vulkan on Linux. [`main`] requests
-//! the high-performance GPU preference (the discrete/performance GPU or
-//! performance core cluster on Apple Silicon).
+//! backend, which uses Metal on macOS, Vulkan on Linux and DX12 on Windows
+//! (the Windows backend can be overridden with `WGPU_BACKEND=vulkan` or `gl`).
+//! [`main`] requests the high-performance GPU preference (the discrete/
+//! performance GPU or performance core cluster on Apple Silicon).
 //!
 //! ## Extending
 //!
@@ -77,6 +82,7 @@ mod macos_open;
 mod macos_print;
 mod parser;
 mod svg;
+mod system;
 #[cfg(test)]
 mod test_fixtures;
 mod ui;
@@ -113,6 +119,17 @@ fn main() {
     let mut wgpu_options = WgpuConfiguration::default();
     if let WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
         setup.power_preference = eframe::egui_wgpu::wgpu::PowerPreference::HighPerformance;
+
+        // wgpu's default enumerates every compiled backend, i.e. Vulkan *and*
+        // DX12 on Windows. On some dual-GPU laptops that combination crashes
+        // inside the graphics drivers during adapter enumeration (observed
+        // with NVIDIA + AMD, wgpu 30). DX12 is the native Windows backend, so
+        // it is used alone by default; `WGPU_BACKEND=vulkan` (or `gl`) still
+        // overrides the choice for machines without a usable DX12 driver.
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            setup.instance_descriptor.backends = eframe::egui_wgpu::wgpu::Backends::DX12;
+        }
     }
 
     // The runtime window icon. On macOS eframe otherwise installs its own

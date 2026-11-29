@@ -309,9 +309,12 @@ const STARTUP_FILE: &str = "start-up.md";
 ///
 /// Candidates are checked in order:
 /// 1. macOS: `Contents/Resources/start-up.md` inside a `.app` bundle.
-/// 2. Linux: `$XDG_DATA_HOME/md-viewer/start-up.md` (default
+/// 2. Windows: `start-up.md` next to the executable (the installer puts it
+///    there).
+/// 3. Linux: `$XDG_DATA_HOME/md-viewer/start-up.md` (default
 ///    `~/.local/share/md-viewer/start-up.md`).
-/// 3. `start-up.md` in the current working directory (for `cargo run`).
+/// 4. Windows fallback: `%APPDATA%\md-viewer\start-up.md`.
+/// 5. `start-up.md` in the current working directory (for `cargo run`).
 ///
 /// The folder is used to resolve relative images and links in the startup
 /// document (for example its logo). A missing or unreadable file is **not** an
@@ -341,7 +344,20 @@ fn startup_candidates() -> Vec<PathBuf> {
         // .app/Contents/MacOS/MD-Viewer → .app/Contents/Resources/start-up.md
         paths.push(contents.join("Resources").join(STARTUP_FILE));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // Portable install: start-up.md sits next to MD-Viewer.exe.
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            paths.push(dir.join(STARTUP_FILE));
+        }
+        // Per-user data folder used when the executable directory is read-only.
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            paths.push(PathBuf::from(app_data).join("md-viewer").join(STARTUP_FILE));
+        }
+    }
+    #[cfg(target_os = "linux")]
     {
         // Installed via the .desktop file: $XDG_DATA_HOME/md-viewer/start-up.md
         // (default ~/.local/share/md-viewer/start-up.md).
@@ -1283,13 +1299,13 @@ impl App {
 
     /// Opens a local file that was clicked in a document. Markdown opens in a
     /// tab; other files go to the system's default application.
-    fn open_linked_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+    fn open_linked_path(&mut self, path: PathBuf) {
         if !path.is_file() {
             self.set_status(format!("File not found: {}", path.display()), true);
         } else if is_markdown(&path) {
             self.open_path(path);
-        } else {
-            ctx.open_url(egui::OpenUrl::new_tab(file_url(&path)));
+        } else if let Err(e) = crate::system::open_path(&path) {
+            self.set_status(format!("Could not open {}: {e}", path.display()), true);
         }
     }
 
@@ -1543,7 +1559,8 @@ impl App {
     }
 
     /// Collects a finished export and reports it. A finished print opens the
-    /// native macOS print dialog, or the desktop PDF viewer on Linux.
+    /// native macOS print dialog, or the default PDF viewer on Linux and
+    /// Windows.
     fn poll_export(&mut self, ctx: &egui::Context) {
         let Some(job) = self.export_job.as_ref() else {
             return;
@@ -1576,7 +1593,7 @@ impl App {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    match open_with_xdg(&path) {
+                    match crate::system::open_path(&path) {
                         Ok(()) => {
                             self.set_status(format!("Print preview: {}", path.display()), false)
                         }
@@ -1589,8 +1606,9 @@ impl App {
     }
 
     /// Prints the current document: exports a temporary PDF and shows the
-    /// native macOS print dialog (PDFKit), or opens the PDF in the desktop
-    /// viewer on Linux (xdg-open), where the user can print it.
+    /// native macOS print dialog (PDFKit), or opens the PDF in the desktop's
+    /// default viewer on Linux and Windows (xdg-open / ShellExecuteW), where
+    /// the user can print it.
     ///
     /// Stale `md-viewer-print-*.pdf` files older than an hour are removed from
     /// the temp directory first, so old print jobs do not pile up. On macOS the
@@ -2460,6 +2478,8 @@ impl App {
         let dialog_w = (ctx.content_rect().width() - 200.0).clamp(440.0, 600.0);
         let install_command = if cfg!(target_os = "macos") {
             "brew install weasyprint"
+        } else if cfg!(target_os = "windows") {
+            "pip install weasyprint"
         } else {
             "sudo apt install weasyprint"
         };
@@ -2467,6 +2487,13 @@ impl App {
             "The command uses Homebrew (brew.sh), or the official installer from \
              weasyprint.org. After installing, press Check again — no restart is needed. \
              The editor and preview work without WeasyPrint; only PDF export needs it."
+        } else if cfg!(target_os = "windows") {
+            "The easiest Windows install is the standalone executable from \
+             weasyprint.org (put `weasyprint.exe` on PATH or in \
+             `%LOCALAPPDATA%\\Programs\\weasyprint\\`). The pip command needs Python \
+             3.10+ and the Pango libraries (see the WeasyPrint Windows guide). Press \
+             Check again after installing; a PATH change needs an app restart. The \
+             editor and preview work without WeasyPrint; only PDF export needs it."
         } else {
             "The command uses apt from Ubuntu's universe repository (or \
              `pip install weasyprint` — WeasyPrint 61+). After installing, press \
@@ -2924,16 +2951,19 @@ impl App {
 /// Installs the system fonts used for the UI, with per-platform fallbacks.
 ///
 /// macOS uses **SF Pro**/SF Mono (Helvetica Neue as a fallback); Linux uses
-/// **Ubuntu Sans**/Ubuntu Sans Mono (Noto or DejaVu as fallbacks). The font
-/// files are read from the system at runtime (never bundled), so the app keeps
-/// the native look of each platform without licensing issues. Custom families
-/// (`bold`, `italic`, `bold-italic`) make real bold/italic text possible —
-/// egui's default font has no separate bold face.
+/// **Ubuntu Sans**/Ubuntu Sans Mono (Noto or DejaVu as fallbacks); Windows uses
+/// **Segoe UI**/**Consolas** (Arial as a fallback). The font files are read
+/// from the system at runtime (never bundled), so the app keeps the native look
+/// of each platform without licensing issues. Custom families (`bold`,
+/// `italic`, `bold-italic`) make real bold/italic text possible — egui's
+/// default font has no separate bold face.
 fn install_system_fonts(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     install_macos_fonts(ctx);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     install_linux_fonts(ctx);
+    #[cfg(target_os = "windows")]
+    install_windows_fonts(ctx);
 }
 
 /// macOS: SF Pro (variable) with SF Mono, falling back to Helvetica Neue.
@@ -3055,7 +3085,7 @@ fn install_macos_fonts(ctx: &egui::Context) {
 /// The Latin faces contain none of those scripts, so they are appended after
 /// the main families; bold CJK cuts are inserted directly behind the Latin
 /// bold face so bold text keeps its weight.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn install_linux_fonts(ctx: &egui::Context) {
     use egui::epaint::text::VariationCoords;
     use egui::{FontData, FontDefinitions, FontFamily};
@@ -3372,12 +3402,227 @@ fn install_linux_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Bold text font (SF Pro bold on macOS, Ubuntu Sans bold on Linux).
+/// Windows: **Segoe UI** for the UI and Markdown, **Consolas** for code.
+///
+/// Segoe UI ships with every supported Windows version; Arial is the fallback
+/// when a cut is missing (Server Core, Wine). CJK, Indic, Arabic/Hebrew and
+/// Thai/Lao collections installed with Windows are appended as script
+/// fallbacks. Font collections (`.ttc`) are read at face 0.
+#[cfg(target_os = "windows")]
+fn install_windows_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+
+    /// Adds the face `index` of `blob` to the front of `family`.
+    fn add_face(
+        fonts: &mut FontDefinitions,
+        blob: &Arc<Vec<u8>>,
+        index: u32,
+        name: &str,
+        family: FontFamily,
+    ) {
+        let data = FontData::from_blob(blob.clone(), index);
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.to_owned());
+    }
+
+    /// Appends `blob` (face `index`) to the *back* of `family` as a fallback.
+    fn add_fallback(
+        fonts: &mut FontDefinitions,
+        blob: &Arc<Vec<u8>>,
+        index: u32,
+        name: &str,
+        family: FontFamily,
+    ) {
+        fonts.font_data.insert(
+            name.to_owned(),
+            Arc::new(FontData::from_blob(blob.clone(), index)),
+        );
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push(name.to_owned());
+    }
+
+    /// Like [`add_fallback`], but inserts directly behind the Latin face of a
+    /// bold-style family (position 1 instead of the end).
+    fn add_bold_fallback(
+        fonts: &mut FontDefinitions,
+        blob: &Arc<Vec<u8>>,
+        index: u32,
+        name: &str,
+        family: FontFamily,
+    ) {
+        fonts.font_data.insert(
+            name.to_owned(),
+            Arc::new(FontData::from_blob(blob.clone(), index)),
+        );
+        if let Some(list) = fonts.families.get_mut(&family) {
+            list.insert(1.min(list.len()), name.to_owned());
+        }
+    }
+
+    /// Reads the first existing file of `names` from `dirs`, in order.
+    fn read_first(dirs: &[PathBuf], names: &[&str]) -> Option<Arc<Vec<u8>>> {
+        names.iter().find_map(|name| {
+            dirs.iter()
+                .find_map(|dir| std::fs::read(dir.join(name)).ok().map(Arc::new))
+        })
+    }
+
+    // Per-user fonts (Windows 10 1809+) before the system font folder.
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let mut dirs = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    dirs.push(windir.join("Fonts"));
+
+    let mut fonts = FontDefinitions::default();
+
+    // ---- Body text: Segoe UI, falling back to Arial --------------------
+    let regular = read_first(&dirs, &["segoeui.ttf", "arial.ttf", "tahoma.ttf"]);
+    let bold = read_first(&dirs, &["segoeuib.ttf", "arialbd.ttf", "tahomabd.ttf"])
+        .or_else(|| regular.clone());
+    let italic = read_first(&dirs, &["segoeuii.ttf", "ariali.ttf"]).or_else(|| regular.clone());
+    let bold_italic =
+        read_first(&dirs, &["segoeuiz.ttf", "arialbi.ttf"]).or_else(|| italic.clone());
+
+    let bold_family = FontFamily::Name("bold".into());
+    let italic_family = FontFamily::Name("italic".into());
+    let bold_italic_family = FontFamily::Name("bold-italic".into());
+    const PROP: FontFamily = FontFamily::Proportional;
+
+    if let Some(blob) = &regular {
+        add_face(&mut fonts, blob, 0, "segoe-ui", PROP);
+    }
+    if let Some(blob) = &bold {
+        add_face(&mut fonts, blob, 0, "segoe-ui-bold", bold_family.clone());
+    }
+    if let Some(blob) = &italic {
+        add_face(
+            &mut fonts,
+            blob,
+            0,
+            "segoe-ui-italic",
+            italic_family.clone(),
+        );
+    }
+    if let Some(blob) = &bold_italic {
+        add_face(
+            &mut fonts,
+            blob,
+            0,
+            "segoe-ui-bold-italic",
+            bold_italic_family.clone(),
+        );
+    }
+
+    // ---- Code: Consolas, else Courier New ------------------------------
+    if let Some(mono) = read_first(&dirs, &["consola.ttf", "cour.ttf"]) {
+        add_face(&mut fonts, &mono, 0, "consolas", FontFamily::Monospace);
+    }
+
+    // ---- Script fallbacks, appended after the Latin faces ---------------
+    //
+    // The collections ship with Windows: Microsoft YaHei (Simplified
+    // Chinese), Microsoft JhengHei (Traditional Chinese), Yu Gothic
+    // (Japanese), Malgun Gothic (Korean), Nirmala UI (Indic scripts),
+    // Tahoma (Arabic/Hebrew) and Leelawadee UI (Thai/Lao).
+    let cjk = [
+        ("msyh", "msyh.ttc", "msyhbd.ttc"),
+        ("msjh", "msjh.ttc", "msjhbd.ttc"),
+        ("yu-gothic", "YuGothR.ttc", "YuGothB.ttc"),
+        ("malgun", "malgun.ttf", "malgunbd.ttf"),
+    ];
+    for (name, regular_name, bold_name) in cjk {
+        let Some(blob) = read_first(&dirs, &[regular_name]) else {
+            continue;
+        };
+        for family in [
+            PROP,
+            italic_family.clone(),
+            bold_italic_family.clone(),
+            FontFamily::Monospace,
+        ] {
+            add_fallback(&mut fonts, &blob, 0, &format!("{name}-f{family:?}"), family);
+        }
+        // Position 1 = directly behind the Latin bold face; the *bold* cut is
+        // inserted afterwards and therefore wins over it.
+        add_bold_fallback(
+            &mut fonts,
+            &blob,
+            0,
+            &format!("{name}-bold-reg"),
+            bold_family.clone(),
+        );
+        add_bold_fallback(
+            &mut fonts,
+            &blob,
+            0,
+            &format!("{name}-bold-italic-reg"),
+            bold_italic_family.clone(),
+        );
+        if let Some(bold_blob) = read_first(&dirs, &[bold_name]) {
+            add_bold_fallback(
+                &mut fonts,
+                &bold_blob,
+                0,
+                &format!("{name}-bold"),
+                bold_family.clone(),
+            );
+            add_bold_fallback(
+                &mut fonts,
+                &bold_blob,
+                0,
+                &format!("{name}-bold-italic"),
+                bold_italic_family.clone(),
+            );
+        }
+    }
+
+    let script_fallbacks: &[(&str, &[&str])] = &[
+        ("nirmala-indic", &["Nirmala.ttc", "Nirmala.ttf"]),
+        ("tahoma-arabic-hebrew", &["tahoma.ttf"]),
+        ("leelawadee-thai-lao", &["LeelawUI.ttf", "LEELAWAD.TTF"]),
+    ];
+    for (name, files) in script_fallbacks {
+        let Some(blob) = read_first(&dirs, files) else {
+            continue;
+        };
+        for family in [
+            PROP,
+            bold_family.clone(),
+            italic_family.clone(),
+            bold_italic_family.clone(),
+            FontFamily::Monospace,
+        ] {
+            add_fallback(&mut fonts, &blob, 0, &format!("{name}-f{family:?}"), family);
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+/// Bold text font (SF Pro bold on macOS, Ubuntu Sans bold on Linux,
+/// Segoe UI bold on Windows).
 fn bold_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("bold".into()))
 }
 
-/// Italic text font (SF Pro Italic on macOS, Ubuntu Sans italic on Linux).
+/// Italic text font (SF Pro Italic on macOS, Ubuntu Sans italic on Linux,
+/// Segoe UI italic on Windows).
 fn italic_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("italic".into()))
 }
@@ -6406,6 +6651,10 @@ mod link_tests {
     fn data_uri_images_are_materialized() {
         let uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
         let file = data_uri_to_temp_file(uri).expect("data URI should decode");
+        // `file:///C:/…` needs one more leading slash removed than `file:///tmp/…`.
+        #[cfg(target_os = "windows")]
+        let path = file.trim_start_matches("file://").trim_start_matches('/');
+        #[cfg(not(target_os = "windows"))]
         let path = file.trim_start_matches("file://");
         assert!(std::fs::read(path).unwrap().starts_with(b"\x89PNG"));
     }
@@ -7431,25 +7680,49 @@ impl BytesLoader for CurlBytesLoader {
     }
 }
 
-/// Downloads one URL with `curl` (resolved from `PATH`, falling back to
-/// `/usr/bin/curl`). Returns `None` when no curl binary exists.
+/// Resolves the `curl` executable: `PATH` first, then the platform's fixed
+/// install location.
+///
+/// Windows 10 1803+ and Windows 11 ship `curl.exe` in `System32`, but a GUI
+/// launch can have a reduced `PATH`, so the System32 copy is probed explicitly.
+/// Desktop launches on Linux (`Exec=` of a `.desktop` file) usually have
+/// `/usr/bin` on `PATH`, but the fixed fallback keeps GUI starts via systemd
+/// services working.
+fn curl_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let names: &[&str] = &["curl.exe", "curl"];
+    #[cfg(not(target_os = "windows"))]
+    let names: &[&str] = &["curl"];
+
+    let on_path = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths).find_map(|dir| {
+            names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    });
+    if let Some(path) = on_path {
+        return Some(path);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let fallback = PathBuf::from(root).join("System32").join("curl.exe");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    if Path::new("/usr/bin/curl").is_file() {
+        return Some(PathBuf::from("/usr/bin/curl"));
+    }
+    None
+}
+
 /// True when `url` points at this machine or a link-local address (loopback,
 /// `localhost`, `0.0.0.0`, `169.254.0.0/16` such as cloud metadata endpoints,
 /// `fe80::/10`). Private LAN addresses are allowed, since intranet images are
 /// legitimate. Redirects are followed by curl and are not re-checked.
-/// Resolves the `curl` executable: `PATH` first, then `/usr/bin/curl`.
-/// Desktop launches (`Exec=` of a `.desktop` file) usually have `/usr/bin` on
-/// `PATH`, but the fixed fallback keeps GUI starts via systemd services working.
-fn curl_path() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("curl").is_file()))
-        .unwrap_or(false);
-    if on_path {
-        return Some(PathBuf::from("curl"));
-    }
-    (Path::new("/usr/bin/curl").is_file()).then(|| PathBuf::from("/usr/bin/curl"))
-}
-
 fn is_local_host(url: &str) -> bool {
     let Some((_, rest)) = url.split_once("://") else {
         return false;
@@ -7483,7 +7756,11 @@ fn fetch_with_curl(url: &str) -> Result<CachedBytes, String> {
         return Err("images from this machine are not fetched".into());
     }
     let Some(curl) = curl_path() else {
-        return Err("curl not found — install it with `sudo apt install curl`".into());
+        return Err(if cfg!(target_os = "windows") {
+            "curl not found — Windows 10 1803+ ships it as C:\\Windows\\System32\\curl.exe".into()
+        } else {
+            "curl not found — install it with `sudo apt install curl`".into()
+        });
     };
     let max_bytes = MAX_REMOTE_BYTES.to_string();
     let output = std::process::Command::new(&curl)
@@ -8759,21 +9036,24 @@ fn hash_key(value: impl Hash) -> u64 {
 }
 
 /// `file://` URI for a local image path, as egui's file loader reads it.
+///
+/// Windows paths need the canonical `file:///C:/folder/file.png` spelling with
+/// forward slashes; `format!("file://{}", path.display())` would produce
+/// `file://C:\…`, which the loader mistakes for a UNC path.
 fn file_uri(path: &Path) -> String {
-    format!("file://{}", path.display())
-}
-
-/// `file://` URL for handing a local file to the system. Spaces and the
-/// characters that end a URL path are escaped.
-fn file_url(path: &Path) -> String {
-    let escaped = path
-        .display()
-        .to_string()
-        .replace('%', "%25")
-        .replace(' ', "%20")
-        .replace('#', "%23")
-        .replace('?', "%3F");
-    format!("file://{escaped}")
+    #[cfg(target_os = "windows")]
+    {
+        let path = path.display().to_string();
+        // UNC share (\\server\share\file) → file://server/share/file.
+        if let Some(share) = path.strip_prefix(r"\\") {
+            return format!("file://{}", share.replace('\\', "/"));
+        }
+        format!("file:///{}", path.replace('\\', "/"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("file://{}", path.display())
+    }
 }
 
 /// Rounded panel for code blocks, diagrams, media and other cards.
@@ -8965,28 +9245,6 @@ fn remove_stale_print_files(dir: &Path, max_age: Duration) {
     }
 }
 
-/// Opens `path` with the desktop's default PDF application (xdg-open) so the
-/// user can print it from there.
-///
-/// xdg-open is freedesktop standard on every Ubuntu desktop; it launches the
-/// viewer asynchronously and returns immediately, so the app stays responsive.
-/// The directory of `path` is inherited, which matters for relative resources.
-/// (macOS uses the native PDFKit print dialog through `macos_print` instead.)
-#[cfg(not(target_os = "macos"))]
-fn open_with_xdg(path: &Path) -> Result<(), String> {
-    match std::process::Command::new("xdg-open")
-        .arg(path)
-        .current_dir(path.parent().unwrap_or(Path::new("/")))
-        .spawn()
-    {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err("xdg-open not found — install the xdg-utils package".to_string())
-        }
-        Err(e) => Err(format!("could not open the PDF: {e}")),
-    }
-}
-
 /// Character index (as used by egui's `TextEdit`) at the start of `line`.
 ///
 /// `line` is 1-based and clamped to the document length.
@@ -9073,7 +9331,7 @@ impl eframe::App for App {
         }
         // A link click in the preview may target another document.
         if let Some(path) = ctx.data_mut(|data| data.remove_temp::<PathBuf>(pending_open_id())) {
-            self.open_linked_path(&ctx, path);
+            self.open_linked_path(path);
         }
         set_preview_find(None);
         if let Some((_, _, at)) = &self.status {
@@ -9332,6 +9590,30 @@ mod startup_tests {
         let doc = crate::parser::parse(&markdown);
         assert!(!markdown.trim().is_empty(), "start-up.md is empty");
         assert!(!doc.blocks.is_empty(), "start-up.md produced no blocks");
+    }
+}
+
+#[cfg(test)]
+mod uri_tests {
+    use super::*;
+
+    /// The local image URI must use the platform's spelling: Unix paths keep
+    /// `file:///…`, Windows drive paths need forward slashes and a leading
+    /// slash, and UNC shares drop the leading `\\`.
+    #[test]
+    fn file_uri_has_the_platform_spelling() {
+        if cfg!(windows) {
+            assert_eq!(
+                file_uri(Path::new(r"C:\docs\a b.png")),
+                "file:///C:/docs/a b.png"
+            );
+            assert_eq!(
+                file_uri(Path::new(r"\\server\share\a.png")),
+                "file://server/share/a.png"
+            );
+        } else {
+            assert_eq!(file_uri(Path::new("/tmp/a b.png")), "file:///tmp/a b.png");
+        }
     }
 }
 

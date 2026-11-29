@@ -28,33 +28,17 @@
 //! * Styling/layout: edit the template and CSS in `html_export.rs`
 //!   (`prepare_print_html`, `MARKDOWN_BODY_CSS`, `PRINT_CSS`).
 //! * WeasyPrint lookup: `PATH` is always searched first; add a fixed
-//!   location to [`WEASYPRINT_FALLBACKS`].
+//!   location to [`weasyprint_fallbacks`].
 
 use crate::html_export;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Fixed locations probed when `weasyprint` is not on `PATH`.
-///
-/// GUI apps launched from Finder inherit a minimal `PATH` (`/usr/bin:/bin`),
-/// so Homebrew locations are probed explicitly.
-#[cfg(target_os = "macos")]
-const WEASYPRINT_FALLBACKS: [&str; 3] = [
-    "/opt/homebrew/bin/weasyprint", // Apple Silicon Homebrew
-    "/usr/local/bin/weasyprint",    // Intel Homebrew / manual install
-    "/usr/bin/weasyprint",          // system install
-];
-
-/// Fixed locations probed when `weasyprint` is not on `PATH`.
-///
-/// GUI apps started from a `.desktop` file do not inherit the user's shell
-/// `PATH` in full when launched through systemd/dbus, so common install
-/// locations are probed explicitly.
-#[cfg(not(target_os = "macos"))]
-const WEASYPRINT_FALLBACKS: [&str; 2] = [
-    "/usr/local/bin/weasyprint", // pipx / pip (root) install
-    "/usr/bin/weasyprint",       // apt install (python3-weasyprint)
-];
+/// Executable names searched on `PATH` (Windows CLI launchers end in `.exe`).
+#[cfg(target_os = "windows")]
+const WEASYPRINT_NAMES: [&str; 1] = ["weasyprint.exe"];
+#[cfg(not(target_os = "windows"))]
+const WEASYPRINT_NAMES: [&str; 1] = ["weasyprint"];
 
 /// Error text when no WeasyPrint executable is found.
 #[cfg(target_os = "macos")]
@@ -62,9 +46,130 @@ const MISSING_WEASYPRINT: &str = "WeasyPrint not found (checked PATH, /opt/homeb
      Please install it, e.g. `brew install weasyprint`.";
 
 /// Error text when no WeasyPrint executable is found.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 const MISSING_WEASYPRINT: &str = "WeasyPrint not found (checked PATH, /usr/local/bin, /usr/bin). \
      Please install it, e.g. `sudo apt install weasyprint`.";
+
+/// Error text when no WeasyPrint executable is found.
+#[cfg(target_os = "windows")]
+const MISSING_WEASYPRINT: &str = "WeasyPrint not found (checked PATH, the Python Scripts folders \
+     and %LOCALAPPDATA%\\Programs\\weasyprint). Please install the Windows executable from \
+     weasyprint.org, or run `pip install weasyprint`.";
+
+/// Fixed locations probed when `weasyprint` is not on `PATH`.
+///
+/// GUI apps inherited from Finder/a `.desktop` launcher often have a reduced
+/// `PATH`; Windows additionally keeps `pip`, `pipx` and stand-alone installs in
+/// per-user folders that are not always exported to the GUI environment.
+fn weasyprint_fallbacks() -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        [
+            "/opt/homebrew/bin/weasyprint", // Apple Silicon Homebrew
+            "/usr/local/bin/weasyprint",    // Intel Homebrew / manual install
+            "/usr/bin/weasyprint",          // system install
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        [
+            "/usr/local/bin/weasyprint", // pipx / pip (root) install
+            "/usr/bin/weasyprint",       // apt install (python3-weasyprint)
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut paths = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let local = PathBuf::from(local);
+            // Stand-alone executable from weasyprint.org, pipx and winget.
+            paths.push(
+                local
+                    .join("Programs")
+                    .join("weasyprint")
+                    .join("weasyprint.exe"),
+            );
+            paths.push(
+                local
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("weasyprint.exe"),
+            );
+            paths.extend(python_script_dirs(&local.join("Programs").join("Python")));
+            // The new Python Install Manager also installs per-user here.
+            paths.extend(python_script_dirs(&local.join("Python")));
+            // Microsoft Store Python (older 3.7-3.12 packaging).
+            paths.extend(store_python_script_dirs(&local.join("Packages")));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            paths.extend(python_script_dirs(&PathBuf::from(roaming).join("Python")));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            paths.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("bin")
+                    .join("weasyprint.exe"),
+            );
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            paths.push(
+                PathBuf::from(program_files)
+                    .join("WeasyPrint")
+                    .join("weasyprint.exe"),
+            );
+        }
+        paths
+    }
+}
+
+/// `Scripts\weasyprint.exe` of every Python installation under `root`
+/// (`%LOCALAPPDATA%\Programs\Python\Python3xx`, `%LOCALAPPDATA%\Python\Python3xx`,
+/// `%APPDATA%\Python\Python3xx`).
+#[cfg(target_os = "windows")]
+fn python_script_dirs(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .map(|path| path.join("Scripts").join("weasyprint.exe"))
+        .collect()
+}
+
+/// `Scripts\weasyprint.exe` of Microsoft Store Python installations.
+///
+/// Store packages keep their user files below
+/// `%LOCALAPPDATA%\Packages\PythonSoftwareFoundation.Python.<version>_<hash>\LocalCache\local-packages\Python3xx\Scripts`.
+#[cfg(target_os = "windows")]
+fn store_python_script_dirs(packages: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(packages) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("pythonsoftwarefoundation.python")
+        })
+        .flat_map(|entry| {
+            let local_packages = entry.path().join("LocalCache").join("local-packages");
+            python_script_dirs(&local_packages)
+        })
+        .collect()
+}
 
 /// Footer label used for a source without a usable file name.
 const DEFAULT_LABEL: &str = "document";
@@ -167,21 +272,19 @@ fn render_pdf_with(
 
 /// Returns the WeasyPrint executable that PDF export will use, if present.
 ///
-/// `PATH` is searched first, then [`WEASYPRINT_FALLBACKS`]. This is a cheap
+/// `PATH` is searched first, then [`weasyprint_fallbacks`]. This is a cheap
 /// file-system check (no process is spawned), used by the startup onboarding
 /// dialog and before opening the export dialog.
 pub fn weasyprint_path() -> Option<PathBuf> {
     let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("weasyprint"))
-            .find(|candidate| candidate.is_file())
+        std::env::split_paths(&path).find_map(|dir| {
+            WEASYPRINT_NAMES
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
     });
-    on_path.or_else(|| {
-        WEASYPRINT_FALLBACKS
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-    })
+    on_path.or_else(|| weasyprint_fallbacks().into_iter().find(|p| p.is_file()))
 }
 
 /// Runs `program html pdf`. A spawn failure names the program; a non-zero
@@ -320,28 +423,46 @@ mod tests {
         let dir = unique_test_dir("failing");
         let (html, pdf) = (dir.join("in.html"), dir.join("out.pdf"));
         std::fs::write(&html, "<p>x</p>").unwrap();
-        // `/usr/bin/false` exists on all Unixes and exits non-zero immediately.
-        let err = run_weasyprint(Path::new("/usr/bin/false"), &html, &pdf).unwrap_err();
+        let err = run_weasyprint(&failing_program(), &html, &pdf).unwrap_err();
         assert!(
             err.contains("exited with"),
             "unexpected error message: {err}"
         );
     }
 
-    /// A failing run must leave an existing PDF untouched and no temporary
-    /// file behind.
+    /// A non-zero exit leaves the existing PDF untouched and no temporary file
+    /// behind.
     #[test]
     fn failed_export_keeps_existing_pdf() {
         let dir = unique_test_dir("keep");
         let out = dir.join("out.pdf");
         std::fs::write(&out, b"old").unwrap();
-        let err = render_pdf_with(Path::new("/usr/bin/false"), "# x", None, "x", &out).unwrap_err();
+        let err = render_pdf_with(&failing_program(), "# x", None, "x", &out).unwrap_err();
         assert!(
             err.contains("exited with"),
             "unexpected error message: {err}"
         );
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// Program that exits non-zero without writing a PDF.
+    ///
+    /// `/usr/bin/false` exists on all Unixes; Windows has no such helper, so
+    /// `find.exe` is used: its first two arguments (the HTML and PDF paths)
+    /// cannot match and it exits with an error.
+    fn failing_program() -> PathBuf {
+        #[cfg(unix)]
+        {
+            PathBuf::from("/usr/bin/false")
+        }
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            root.join("System32").join("find.exe")
+        }
     }
 
     /// The real export path on a machine with WeasyPrint installed must

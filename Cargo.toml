@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/JoergKau/Enhanced-Markdown-File-Viewer"
-description = "Native Markdown editor and viewer for macOS (Apple Silicon) and Linux"
+description = "Native Markdown editor and viewer for macOS (Apple Silicon), Linux and Windows"
 
 [dependencies]
 # The windowing backends ("x11", "wayland") are enabled only for Linux in the
@@ -40,6 +40,12 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSAttributedString", "NSImage", "NSParagraphStyle", "NSText", "NSPrintInfo", "NSPrintOperation", "NSWindow", "objc2-core-foundation"] }
 objc2-pdf-kit = { version = "0.3", default-features = false, features = ["std", "PDFDocument", "objc2-app-kit"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSDictionary", "NSAttributedString", "NSRange", "NSURL", "NSBundle"] }
+
+# Windows: ShellExecuteW opens local files and the print-preview PDF in the
+# user's default application (see src/system.rs). Paths are passed as UTF-16,
+# so spaces, `&` and non-ASCII characters need no shell quoting.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 # Desktop GUI app: size over marginal speed.

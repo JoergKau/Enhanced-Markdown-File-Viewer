@@ -10,6 +10,8 @@
 !/build.sh
 !/build_app.sh
 !/build_linux.sh
+!/build_windows.ps1
+!/install_windows.ps1
 !/README.md
 !/LICENSE
 !/feature-list.md
@@ -21,6 +23,7 @@
 !/assets/AppIcon.icns
 !/assets/md-viewer-256.png
 !/assets/md-viewer-512.png
+!/assets/md-viewer.ico
 
 # Local working notes (project brief, bug log, rules) are never published.
 /stuff/

@@ -1,8 +1,8 @@
 # MD-Viewer — Feature List
 
-A native Markdown editor and viewer for **macOS on Apple Silicon** and
-**Linux**, written in Rust with egui/eframe (wgpu → Metal/Vulkan), winit and
-pulldown-cmark.
+A native Markdown editor and viewer for **macOS on Apple Silicon**, **Linux**
+and **Windows**, written in Rust with egui/eframe (wgpu → Metal/Vulkan/DX12),
+winit and pulldown-cmark.
 
 ## Markdown
 
@@ -49,8 +49,8 @@ pulldown-cmark.
 - UTF-8/UTF-16/BOM/Windows-1252 input; a save writes the file back in the same
   encoding (UTF-8 with a warning if a character cannot be represented);
   CJK, Arabic, Hebrew and other scripts via system fonts (Noto/DejaVu on Linux,
-  SF Pro and the egui fallbacks on macOS), with run-level bidi ordering for
-  mixed-direction text.
+  Segoe UI/CJK collections on Windows, SF Pro and the egui fallbacks on macOS),
+  with run-level bidi ordering for mixed-direction text.
 - Relative `.md` links, wiki-links and wiki embeds open in tabs; `![[Note]]`
   transclusion is cycle-safe. Local files open with the system handler.
 - Remote images are fetched with `curl` (HTTP/HTTPS only, no loopback or
@@ -67,27 +67,33 @@ pulldown-cmark.
   running instance (Apple Events forwarded through a delegate hook).
 - Linux: the `.desktop` entry registers MD-Viewer for `text/markdown` and
   `text/x-markdown`; files open from the file manager.
+- Windows: the installer registers a per-user *Open with MD-Viewer* entry for
+  `.md`, `.markdown` and `.mdown`; double-clicking a file starts the app with
+  the file path as its argument.
 - Close confirmation with **Save / Don't Save / Cancel**; closing the window
   saves all dirty tabs.
 - `start-up.md` is loaded at launch as an untitled document. macOS reads
   `MD-Viewer.app/Contents/Resources/start-up.md`; Linux reads
   `$XDG_DATA_HOME/md-viewer/start-up.md` (default
-  `~/.local/share/md-viewer/`). `cargo run` uses the working directory.
-  Relative images resolve against its folder. Deleting it starts an empty
-  document.
+  `~/.local/share/md-viewer/`); Windows reads the copy next to `MD-Viewer.exe`
+  (fallback `%APPDATA%\md-viewer\start-up.md`). `cargo run` uses the working
+  directory. Relative images resolve against its folder. Deleting it starts an
+  empty document.
 
 ## PDF export
 
 - One-click **Export PDF** (Cmd/Ctrl+E) with a native save dialog. **Print**
   (Cmd/Ctrl+P) exports a temporary PDF and shows the native macOS print dialog
-  (PDFKit) or opens it with the Linux desktop PDF viewer (`xdg-open`). The
-  export runs in the background, so the window stays responsive.
+  (PDFKit) or opens it in the platform's default PDF viewer (`xdg-open` on
+  Linux, `ShellExecuteW` on Windows). The export runs in the background, so the
+  window stays responsive.
 - A4 pagination, running footer, selectable text, clickable links, embedded
   images, styled code/tables/callouts, typeset math and Mermaid diagrams.
 - Uses the mandatory **WeasyPrint** CLI (`brew install weasyprint` on macOS,
-  `sudo apt install weasyprint` on Linux) — no fallback writer. When it is
-  missing, the button is greyed out and an onboarding dialog offers the
-  platform's install command and a re-check.
+  `sudo apt install weasyprint` on Linux, the Windows executable from
+  weasyprint.org or `pip install weasyprint` on Windows) — no fallback writer.
+  When it is missing, the button is greyed out and an onboarding dialog offers
+  the platform's install command and a re-check.
 - PDF output follows GFM; preview-only extensions are printed as source.
 
 ## User interface
@@ -95,24 +101,29 @@ pulldown-cmark.
 - Permanent **dark** slate/charcoal theme plus a warm **Paper** light theme.
 - macOS uses SF Pro for UI and Markdown and SF Mono for code (Helvetica Neue
   fallback); Linux uses Ubuntu Sans and Ubuntu Sans Mono with Noto/DejaVu
-  fallbacks. No font picker.
-- Native app icon and `.app`/`.desktop` integration, an About panel with a
-  clickable project link, status toasts.
+  fallbacks; Windows uses Segoe UI with Consolas for code and the Windows CJK /
+  Indic / Thai collections as script fallbacks. No font picker.
+- Native app icon and `.app`/`.desktop`/Start Menu integration, an About panel
+  with a clickable project link, status toasts.
 - Keyboard shortcuts: Cmd/Ctrl+O, +S, +Shift+S, +E, +P, +W, +F,
   +G/+Shift+G, +Shift+O, +Shift+P, +/−/0, +X/C/V, +A. On macOS, Ctrl+C/X/V/A
   also work.
 
 ## Technical
 
-- Rust 2024 · eframe/egui 0.37 · wgpu (Metal on macOS, Vulkan on Linux) ·
-  winit 0.30 · pulldown-cmark 0.13.
+- Rust 2024 · eframe/egui 0.37 · wgpu (Metal on macOS, Vulkan on Linux,
+  DX12 on Windows) · winit 0.30 · pulldown-cmark 0.13.
 - macOS: arm64, macOS 11+. Linux: x86_64, built against Ubuntu 26.04 and
-  running on any desktop Linux with X11/Wayland and Vulkan.
-- 203 unit/integration tests plus an ignored deep render pass; zero build,
-  clippy and rustfmt warnings on macOS, and the same sources check cleanly for
-  the Linux target.
+  running on any desktop Linux with X11/Wayland and Vulkan. Windows: x64,
+  Windows 10/11.
+- 204 unit/integration tests on macOS (201 on Linux and Windows) plus an
+  ignored deep render pass; zero build, clippy and rustfmt warnings on macOS,
+  and the same sources check cleanly for the Linux and Windows targets.
 - Packaging: `build_app.sh` creates a signed/notarizable `.app` and
   `dist/md-viewer-<version>-macos.zip` with SHA-256 checksum; `build_linux.sh`
   installs user-locally (`~/.local/bin`, `.desktop`, hicolor icons) and creates
-  `dist/md-viewer-<version>-linux.tar.gz` with SHA-256 checksum. `build.sh`
-  dispatches to the right script.
+  `dist/md-viewer-<version>-linux.tar.gz` with SHA-256 checksum;
+  `build_windows.ps1` installs per-user (`%LOCALAPPDATA%\Programs\MD-Viewer`,
+  Start Menu shortcut, file association) and creates
+  `dist/md-viewer-<version>-windows-<arch>.zip` with SHA-256 checksum.
+  `build.sh` dispatches to the right script.

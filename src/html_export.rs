@@ -917,7 +917,7 @@ const MARKDOWN_BODY_CSS: &str = r##"
   .markdown-body strong { font-weight: 600; }
   .markdown-body em { font-style: italic; }
   .markdown-body blockquote { margin: 0 0 1em; padding: 0.5em 1em; color: #1a1a1a; opacity: 0.8; border-left: 0.25em solid #e0e0e0; background: #f1f5f9; }
-  .markdown-body code { background: #f6f8fa; padding: 0.2em 0.4em; border-radius: 3px; font-size: 0.875em; font-family: 'SF Mono', 'SFMono-Regular', 'Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', Menlo, Consolas, monospace; }
+  .markdown-body code { background: #f6f8fa; padding: 0.2em 0.4em; border-radius: 3px; font-size: 0.875em; font-family: 'SF Mono', 'SFMono-Regular', 'Ubuntu Sans Mono', 'Ubuntu Mono', 'Cascadia Mono', 'Consolas', 'DejaVu Sans Mono', Menlo, Consolas, monospace; }
   .markdown-body pre { background: #f6f8fa; padding: 16px; border-radius: 6px; margin: 0 0 1em; }
   .markdown-body pre code { background: none; padding: 0; font-size: 0.85em; line-height: 1.6; }
   .markdown-body ul, .markdown-body ol { margin: 0 0 1em; padding-left: 2em; }
@@ -1027,7 +1027,7 @@ fn prepare_print_html(markdown_html: &str, filename: &str) -> String {
   }}
 }}
 body {{
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Ubuntu Sans', 'Ubuntu', 'Noto Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Ubuntu Sans', 'Ubuntu', 'Noto Sans', 'DejaVu Sans', Helvetica, Arial, sans-serif;
   line-height: 1.5;
   font-size: 10pt;
   color: #1a1a1a;
