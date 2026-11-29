@@ -4,7 +4,7 @@
 #
 # Usage:
 #   ./build_app.sh                 # build MD-Viewer.app (ad-hoc signed)
-#   ./build_app.sh --package       # build + dist/MD-Viewer-<version>-arm64.zip
+#   ./build_app.sh --package       # build + dist/md-viewer-<version>-macos.zip
 #   ./build_app.sh --install       # build + replace /Applications/MD-Viewer.app
 #
 # Distribution signing / notarization (optional, requires an Apple Developer
@@ -173,7 +173,7 @@ LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchService
 
 package_app() {
   mkdir -p dist
-  local name="${APP_NAME}-${VERSION}-arm64.zip"
+  local name="md-viewer-$VERSION-macos.zip"
   local zip="dist/$name"
   rm -f "$zip" "$zip.sha256"
 

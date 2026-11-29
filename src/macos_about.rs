@@ -17,10 +17,10 @@
 //! app depends on Objective-C.
 
 /// Project page shown in the About panel.
-const PROJECT_PAGE: &str = "https://github.com/JoergKau";
+const PROJECT_PAGE: &str = "https://github.com/JoergKau/Enhanced-Markdown-File-Viewer";
 
 /// Prefix before the URL in the credits block (used for the link range).
-const CREDITS_PREFIX: &str = "Enhanced Markdown File Viewer for macOS\nProject Page: ";
+const CREDITS_PREFIX: &str = "Enhanced Markdown File Viewer\nProject Page: ";
 
 /// Copyright shown in the credits when no `.app` bundle provides one.
 const COPYRIGHT: &str = "Copyright © 2026 JoKa. MIT License.";

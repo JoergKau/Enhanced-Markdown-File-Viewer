@@ -1,4 +1,4 @@
-//! PDF export — mandatory WeasyPrint pipeline.
+//! PDF export — mandatory WeasyPrint pipeline (ported from the reference implementation).
 //!
 //! [`export_pdf`] renders the raw Markdown source into a complete,
 //! print-ready HTML file ([`crate::html_export`]), writes it to a temporary
@@ -38,15 +38,33 @@ use std::path::{Path, PathBuf};
 ///
 /// GUI apps launched from Finder inherit a minimal `PATH` (`/usr/bin:/bin`),
 /// so Homebrew locations are probed explicitly.
+#[cfg(target_os = "macos")]
 const WEASYPRINT_FALLBACKS: [&str; 3] = [
     "/opt/homebrew/bin/weasyprint", // Apple Silicon Homebrew
     "/usr/local/bin/weasyprint",    // Intel Homebrew / manual install
     "/usr/bin/weasyprint",          // system install
 ];
 
+/// Fixed locations probed when `weasyprint` is not on `PATH`.
+///
+/// GUI apps started from a `.desktop` file do not inherit the user's shell
+/// `PATH` in full when launched through systemd/dbus, so common install
+/// locations are probed explicitly.
+#[cfg(not(target_os = "macos"))]
+const WEASYPRINT_FALLBACKS: [&str; 2] = [
+    "/usr/local/bin/weasyprint", // pipx / pip (root) install
+    "/usr/bin/weasyprint",       // apt install (python3-weasyprint)
+];
+
 /// Error text when no WeasyPrint executable is found.
+#[cfg(target_os = "macos")]
 const MISSING_WEASYPRINT: &str = "WeasyPrint not found (checked PATH, /opt/homebrew/bin, /usr/local/bin, /usr/bin). \
      Please install it, e.g. `brew install weasyprint`.";
+
+/// Error text when no WeasyPrint executable is found.
+#[cfg(not(target_os = "macos"))]
+const MISSING_WEASYPRINT: &str = "WeasyPrint not found (checked PATH, /usr/local/bin, /usr/bin). \
+     Please install it, e.g. `sudo apt install weasyprint`.";
 
 /// Footer label used for a source without a usable file name.
 const DEFAULT_LABEL: &str = "document";
@@ -302,7 +320,7 @@ mod tests {
         let dir = unique_test_dir("failing");
         let (html, pdf) = (dir.join("in.html"), dir.join("out.pdf"));
         std::fs::write(&html, "<p>x</p>").unwrap();
-        // `/usr/bin/false` exists on macOS and exits non-zero immediately.
+        // `/usr/bin/false` exists on all Unixes and exits non-zero immediately.
         let err = run_weasyprint(Path::new("/usr/bin/false"), &html, &pdf).unwrap_err();
         assert!(
             err.contains("exited with"),

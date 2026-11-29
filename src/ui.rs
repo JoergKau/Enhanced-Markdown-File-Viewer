@@ -65,12 +65,16 @@ use eframe::egui::{
     self, Align, Checkbox, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, Modifiers,
     Rect, RichText, ScrollArea, Stroke, TextFormat, TextStyle, Ui, Vec2,
 };
+use std::collections::HashMap;
+#[cfg(target_os = "macos")]
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::load::{
@@ -91,7 +95,7 @@ mod theme {
     pub enum Mode {
         #[default]
         Dark,
-        /// Warm off-white reading theme.
+        /// Warm off-white reading theme (the reference implementation's light "paper" look).
         Paper,
     }
 
@@ -267,7 +271,7 @@ use theme::*;
 /// Font size that represents 100% magnification in the toolbar.
 /// `A−`/`A+` change it in 1 px steps; the readout is relative to this value.
 const DEFAULT_FONT_SIZE: f32 = 16.0;
-/// Smallest/largest content font size (`A−`/`A+`, ⌘−/⌘+).
+/// Smallest/largest content font size (`A−`/`A+`, Cmd/Ctrl+−/Cmd/Ctrl++).
 const MIN_FONT_SIZE: f32 = 9.0;
 const MAX_FONT_SIZE: f32 = 36.0;
 /// Width/height shared by the `A−`, magnification readout and `A+` controls.
@@ -280,6 +284,20 @@ const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "txt"];
 const IMAGE_ZOOM_MIN: f32 = 0.05;
 const IMAGE_ZOOM_MAX: f32 = 8.0;
 
+/// Rewrites Windows/Linux shortcut hints for the current platform.
+///
+/// Hover texts and context menus are written once with `Ctrl+…`; on macOS the
+/// same text is shown with the native symbols (`Ctrl+Shift+P` → `⌘⇧P`).
+fn shortcut_hint(text: &str) -> String {
+    if cfg!(target_os = "macos") {
+        text.replace("Ctrl+Shift+", "⌘⇧")
+            .replace("Ctrl+", "⌘")
+            .replace("Shift+", "⇧")
+    } else {
+        text.to_owned()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App state
 // ---------------------------------------------------------------------------
@@ -290,8 +308,10 @@ const STARTUP_FILE: &str = "start-up.md";
 /// Loads the startup document and the folder it came from.
 ///
 /// Candidates are checked in order:
-/// 1. `Contents/Resources/start-up.md` inside a `.app` bundle,
-/// 2. `start-up.md` in the current working directory (for `cargo run`).
+/// 1. macOS: `Contents/Resources/start-up.md` inside a `.app` bundle.
+/// 2. Linux: `$XDG_DATA_HOME/md-viewer/start-up.md` (default
+///    `~/.local/share/md-viewer/start-up.md`).
+/// 3. `start-up.md` in the current working directory (for `cargo run`).
 ///
 /// The folder is used to resolve relative images and links in the startup
 /// document (for example its logo). A missing or unreadable file is **not** an
@@ -314,12 +334,30 @@ fn startup_document_from(candidates: &[PathBuf]) -> (String, Option<PathBuf>) {
 /// Candidate locations for [`STARTUP_FILE`], most specific first.
 fn startup_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
+    #[cfg(target_os = "macos")]
     if let Ok(exe) = std::env::current_exe()
         && let Some(contents) = exe.parent().and_then(Path::parent)
     {
         // .app/Contents/MacOS/MD-Viewer → .app/Contents/Resources/start-up.md
         paths.push(contents.join("Resources").join(STARTUP_FILE));
     }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Installed via the .desktop file: $XDG_DATA_HOME/md-viewer/start-up.md
+        // (default ~/.local/share/md-viewer/start-up.md).
+        if let Some(data_dir) = std::env::var_os("XDG_DATA_HOME") {
+            paths.push(PathBuf::from(data_dir).join("md-viewer").join(STARTUP_FILE));
+        } else if let Some(home) = std::env::var_os("HOME") {
+            paths.push(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("md-viewer")
+                    .join(STARTUP_FILE),
+            );
+        }
+    }
+    // Inside the project checkout / `cargo run`: the current directory.
     if let Ok(cwd) = std::env::current_dir() {
         paths.push(cwd.join(STARTUP_FILE));
     }
@@ -329,12 +367,13 @@ fn startup_candidates() -> Vec<PathBuf> {
 /// How the document is displayed.
 ///
 /// The app opens in the rendered Markdown view by default. Edit mode replaces
-/// the whole preview with a rich in-place editor; there is no split view.
+/// the whole preview with a centered, live-styled Markdown editor; there is no
+/// split view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ViewMode {
     /// Rendered Markdown (default).
     Preview,
-    /// Rich blocks with the clicked block opened as raw source.
+    /// Full-window rich Markdown source editor.
     Editor,
 }
 
@@ -355,7 +394,7 @@ struct EditorJump {
 }
 
 impl ViewMode {
-    /// The other view mode (⌘⇧P).
+    /// The other view mode (Cmd/Ctrl+Shift+P).
     fn toggled(self) -> Self {
         match self {
             ViewMode::Preview => ViewMode::Editor,
@@ -465,6 +504,16 @@ struct MathTexture {
     size: Vec2,
 }
 
+/// Formulas longer than this are treated as mis-detected math and shown as
+/// styled source text instead of being typeset.
+///
+/// Real formulas are short. When plain prose contains two `$` characters
+/// (a C# interpolated string or stack trace, say) the parser produces one
+/// enormous "formula" from the text between them: typesetting it is slow and
+/// the raster can become wider than any GPU texture, which used to crash the
+/// wgpu backend.
+const MAX_FORMULA_CHARS: usize = 1_000;
+
 /// Lazy LaTeX renderer and texture cache.
 ///
 /// Uses `latex-rust` (pure Rust, embedded STIX Two Math font) with its PNG
@@ -512,6 +561,12 @@ impl MathCache {
 
     /// Parses/lays out/rasterizes one formula and uploads it as a texture.
     fn render(&mut self, ctx: &egui::Context, key: &MathKey) -> Option<MathTexture> {
+        // Guard against mis-detected math: prose between two `$` characters
+        // would otherwise be typeset into an enormous raster.
+        if key.tex.chars().count() > MAX_FORMULA_CHARS {
+            return None;
+        }
+
         let font = self
             .font
             .get_or_insert_with(|| latex_rust::MathFont::stix_two_math().ok())
@@ -531,6 +586,18 @@ impl MathCache {
         let rgba = image.to_rgba8();
         let width = rgba.width() as usize;
         let height = rgba.height() as usize;
+        // A typeset raster wider/taller than the GPU's texture limit would
+        // panic the wgpu backend (validation errors are fatal there).
+        let max_side = ctx.input(|i| i.max_texture_side);
+        if width > max_side || height > max_side {
+            log::warn!(
+                "typeset formula is {}x{} px, beyond the {} px texture limit; showing the source",
+                width,
+                height,
+                max_side
+            );
+            return None;
+        }
         let color_image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba.as_raw());
         let handle = ctx.load_texture(
             format!("latex:{}:{}:{}", key.size_cent, key.display, key.tex),
@@ -589,6 +656,14 @@ struct TabState {
     last_cursor: (usize, usize),
     preview_line: Option<usize>,
     preview_top_line: usize,
+    /// Exact vertical scroll offset of the preview, in points from the top.
+    /// Saved on every frame so switching tabs restores the reading position.
+    scroll_offset: f32,
+    /// Measured/estimated preview block heights for this document.
+    metrics: PreviewMetrics,
+    /// Bumped when this tab's document is (re)parsed. Keys [`TabState::metrics`]
+    /// so measured heights survive tab switches.
+    doc_revision: u64,
 }
 
 impl TabState {
@@ -606,6 +681,9 @@ impl TabState {
             last_cursor: (1, 1),
             preview_line: None,
             preview_top_line: 1,
+            scroll_offset: 0.0,
+            metrics: PreviewMetrics::default(),
+            doc_revision: 1,
         }
     }
 
@@ -795,7 +873,7 @@ struct PreviewKey {
 
 /// Measured/estimated heights of top-level preview blocks, used to render only
 /// the visible window of very large documents.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PreviewMetrics {
     key: PreviewKey,
     heights: Vec<f32>,
@@ -847,7 +925,7 @@ pub struct App {
     find_index: usize,
     find_cache: (String, u64),
     find_focus: bool,
-    /// Font size (editor & preview; ⌘+/⌘− zoom).
+    /// Font size (editor & preview; Cmd/Ctrl++ / Cmd/Ctrl+− zoom).
     font_size: f32,
     /// Status toast: (text, is_error, timestamp).
     status: Option<(String, bool, Instant)>,
@@ -868,17 +946,26 @@ pub struct App {
     math_cache: MathCache,
     /// Monotonic revision used to invalidate preview layout caches.
     preview_revision: u64,
+    /// Revision of the active tab's parsed document. Keys the preview metrics;
+    /// unlike [`App::preview_revision`] it does not change on tab switches.
+    doc_revision: u64,
     /// Cached heights for the virtualized preview.
     preview_metrics: PreviewMetrics,
+    /// Exact vertical scroll offset of the preview, in points. Updated every
+    /// frame and saved with the tab so switching back restores the position.
+    scroll_offset: f32,
+    /// Offset to force on the preview's ScrollArea on the next frame (tab
+    /// switch or freshly opened file). Consumed by [`preview_ui`].
+    restore_scroll: Option<f32>,
     /// Pending caret move for the source editor (Edit mode only), set by
-    /// preview double-clicks, outline clicks and find reveals. Consumed by
-    /// [`editor_central`] on the next frame.
+    /// preview clicks, outline clicks and find reveals. Consumed by
+    /// [`editor_ui`] on the next frame.
     jump_line: Option<EditorJump>,
     /// Pending preview scroll target (source line) when switching from the
     /// editor back to the rendered preview.
     preview_line: Option<usize>,
     /// Source line of the first visible preview block (updated every frame).
-    /// Used when switching from Preview to Edit so the editor opens in the
+    /// Used when switching from Preview to Edit so both panes show the same
     /// section the user was reading.
     preview_top_line: usize,
     /// Open "save changes before closing?" confirmation dialog.
@@ -889,8 +976,12 @@ pub struct App {
     /// Whether the WeasyPrint CLI was found. Controls the Export PDF button
     /// (greyed out while PDF export is unavailable).
     weasyprint_ready: bool,
-    /// Whether the macOS open-document delegate hooks are installed.
+    /// Whether the macOS open-document delegate hooks are installed. Unused on
+    /// other platforms, where files arrive on the command line or as drops.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     open_glue_installed: bool,
+    /// Open "About MD-Viewer" panel (user-invoked from the toolbar).
+    about_dialog: bool,
 }
 
 impl App {
@@ -899,12 +990,18 @@ impl App {
     /// `initial` optionally opens a file passed on the command line.
     pub fn new(cc: &eframe::CreationContext, initial: Option<PathBuf>) -> Self {
         apply_theme(&cc.egui_ctx);
+        // Install the capping loader first: egui tries image loaders in order,
+        // and the stock loaders would hand oversized textures straight to the
+        // GPU (fatal wgpu validation error).
+        cc.egui_ctx
+            .add_image_loader(Arc::new(CappedImageLoader::default()));
         install_image_loaders(&cc.egui_ctx);
-        // Remote images are downloaded with the system `curl` (present on
-        // every macOS install). This is deliberately not the `egui_extras`
-        // HTTP loader: `ureq`'s non-blocking connect can fail with EBADF in
-        // release builds of the GUI app on macOS. curl uses the system network
-        // stack (including VPN/proxy settings) and is rock solid.
+        // Remote images are downloaded with the system `curl` (shipped with
+        // macOS and installed on every Ubuntu desktop). This is deliberately
+        // not the `egui_extras` HTTP loader: `ureq`'s non-blocking connect can
+        // fail with EBADF in release builds of the GUI app. curl uses the
+        // system network stack (including VPN/proxy settings) and is rock
+        // solid.
         cc.egui_ctx
             .add_bytes_loader(Arc::new(CurlBytesLoader::default()));
         // egui_extras' SvgLoader only recognizes URIs that end in `.svg`.
@@ -913,6 +1010,7 @@ impl App {
         cc.egui_ctx
             .add_image_loader(Arc::new(SvgSniffLoader::default()));
         install_system_fonts(&cc.egui_ctx);
+        #[cfg(target_os = "macos")]
         crate::macos_open::set_context(cc.egui_ctx.clone());
 
         let (text, startup_base) = startup_document();
@@ -951,7 +1049,10 @@ impl App {
             image_viewer: None,
             math_cache: MathCache::default(),
             preview_revision: 1,
+            doc_revision: 1,
             preview_metrics: PreviewMetrics::default(),
+            scroll_offset: 0.0,
+            restore_scroll: None,
             jump_line: None,
             preview_line: None,
             preview_top_line: 1,
@@ -959,6 +1060,7 @@ impl App {
             weasyprint_dialog: !weasyprint_ready,
             weasyprint_ready,
             open_glue_installed: false,
+            about_dialog: false,
         };
         app.store_active();
         if let Some(path) = initial {
@@ -992,6 +1094,9 @@ impl App {
             last_cursor: self.last_cursor,
             preview_line: self.preview_line,
             preview_top_line: self.preview_top_line,
+            scroll_offset: self.scroll_offset,
+            metrics: self.preview_metrics.clone(),
+            doc_revision: self.doc_revision,
         }
     }
 
@@ -1019,12 +1124,19 @@ impl App {
         self.cursor_key = None;
         // A caret move is only meant for the tab that requested it.
         self.jump_line = None;
-        // Restore the reading position: remember where the tab was left and
-        // scroll the preview there on the next frame.
-        self.preview_line = tab
-            .preview_line
-            .or_else(|| Some(tab.preview_top_line.max(1)));
+        // Restore the reading position exactly: the preview's ScrollArea is
+        // forced back to the tab's saved offset on the next frame. The scroll
+        // offset is per tab (the ScrollArea id is shared, so without the
+        // override the previous tab's position would leak in). A pending
+        // preview jump still takes precedence over the offset.
+        self.preview_line = tab.preview_line;
         self.preview_top_line = tab.preview_top_line;
+        self.scroll_offset = tab.scroll_offset;
+        self.restore_scroll = Some(tab.scroll_offset);
+        // Keep the measured preview heights; they are keyed by this tab's
+        // document revision and stay valid across switches.
+        self.preview_metrics = tab.metrics;
+        self.doc_revision = tab.doc_revision;
         self.preview_revision = self.preview_revision.wrapping_add(1);
         self.image_viewer = None;
     }
@@ -1143,6 +1255,10 @@ impl App {
                 self.jump_line = None;
                 self.preview_line = None;
                 self.preview_top_line = 1;
+                // A new document starts at the top (the shared ScrollArea id
+                // would otherwise resume the previous document's offset).
+                self.scroll_offset = 0.0;
+                self.restore_scroll = Some(0.0);
                 self.last_cursor = (1, 1);
                 self.reparse();
                 self.store_active();
@@ -1177,12 +1293,11 @@ impl App {
         }
     }
 
-    /// Switches the whole window between Preview and Edit.
+    /// Switches the view mode.
     ///
-    /// The modes are two full-window views, so the switch also carries the
-    /// reading position across: leaving Edit scrolls the preview to the caret's
-    /// section, and entering Edit puts the caret in the section that was at
-    /// the top of the preview.
+    /// When leaving the editor for the rendered preview, remember the editor
+    /// caret line so the preview scrolls to the same section instead of
+    /// restoring its old scroll offset.
     fn set_mode(&mut self, mode: ViewMode) {
         if mode != self.mode {
             match (self.mode, mode) {
@@ -1211,6 +1326,7 @@ impl App {
     fn reparse(&mut self) {
         self.doc = parser::parse(&self.text);
         self.preview_revision = self.preview_revision.wrapping_add(1);
+        self.doc_revision = self.doc_revision.wrapping_add(1);
         (self.line_count, self.word_count) = text_stats(&self.text);
     }
 
@@ -1258,9 +1374,9 @@ impl App {
         self.path.is_none() && !self.dirty && self.text.trim().is_empty()
     }
 
-    /// Loads a file into a new tab (used by dialog, drag & drop and macOS
-    /// open events). If the file is already open, its tab is activated. A
-    /// pristine Untitled tab is reused instead of creating a new one.
+    /// Loads a file into a new tab (used by dialog and drag & drop). If the
+    /// file is already open, its tab is activated. A pristine Untitled tab
+    /// is reused instead of creating a new one.
     fn open_path(&mut self, path: PathBuf) {
         if let Some(index) = self.find_tab(&path) {
             if index != self.active_tab {
@@ -1427,7 +1543,7 @@ impl App {
     }
 
     /// Collects a finished export and reports it. A finished print opens the
-    /// macOS print dialog here, on the main thread.
+    /// native macOS print dialog, or the desktop PDF viewer on Linux.
     fn poll_export(&mut self, ctx: &egui::Context) {
         let Some(job) = self.export_job.as_ref() else {
             return;
@@ -1458,17 +1574,28 @@ impl App {
                         Err(e) => self.set_status(format!("Print failed: {e}"), true),
                     }
                 }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    match open_with_xdg(&path) {
+                        Ok(()) => {
+                            self.set_status(format!("Print preview: {}", path.display()), false)
+                        }
+                        Err(e) => self.set_status(format!("Print failed: {e}"), true),
+                    }
+                }
             }
             (true, Err(e)) => self.set_status(format!("Print failed: {e}"), true),
         }
     }
 
     /// Prints the current document: exports a temporary PDF and shows the
-    /// native macOS print dialog (PDFKit).
+    /// native macOS print dialog (PDFKit), or opens the PDF in the desktop
+    /// viewer on Linux (xdg-open), where the user can print it.
     ///
     /// Stale `md-viewer-print-*.pdf` files older than an hour are removed from
-    /// the temp directory first. The print sheet is non-blocking, so the file
-    /// the current print uses cannot be deleted right away.
+    /// the temp directory first, so old print jobs do not pile up. On macOS the
+    /// print sheet is non-blocking, so the file the current print uses cannot
+    /// be deleted right away.
     fn print_document(&mut self) {
         if !self.require_weasyprint() {
             return;
@@ -1513,10 +1640,10 @@ impl App {
 
     /// Keyboard shortcuts, active only when no modal owns the input.
     ///
-    /// ⌘O open · ⌘S save · ⌘⇧S save as · ⌘E export PDF · ⌘W close tab ·
-    /// ⌘P print · ⌘⇧P toggle Preview/Edit · ⌘⇧O outline · ⌘F find ·
-    /// ⌘G next match · ⌘⇧G previous match · ⌘+ / ⌘= larger · ⌘− smaller ·
-    /// ⌘0 reset zoom · Esc closes the find bar.
+    /// Cmd/Ctrl+O open · +S save · +Shift+S save as · +E export PDF · +W close tab ·
+    /// +P print · +Shift+P toggle Preview/Edit · +Shift+O outline · +F find ·
+    /// +G next match · +Shift+G previous match · +/+ the plus key larger ·
+    /// +− smaller · +0 reset zoom · Esc closes the find bar.
     ///
     /// The key is read inside `ctx.input`, but the action runs after the
     /// closure returns: dialogs and the print sheet must not run while egui's
@@ -1583,7 +1710,8 @@ impl App {
     }
 
     /// Installs the macOS open-document hooks (once) and drains files opened
-    /// from Finder.
+    /// from Finder. A no-op outside macOS.
+    #[cfg(target_os = "macos")]
     fn handle_macos_open(&mut self) {
         if !self.open_glue_installed {
             self.open_glue_installed = crate::macos_open::install();
@@ -1635,8 +1763,9 @@ impl App {
                         self.export_pdf();
                     }
 
-                    // Print uses the same mandatory WeasyPrint path, then hands
-                    // the PDF to Preview for the system print dialog.
+                    // Print uses the same mandatory WeasyPrint path, then shows
+                    // the native macOS print dialog (or opens the PDF in the
+                    // desktop viewer on Linux).
                     let print_text = if self.weasyprint_ready {
                         RichText::new("Print")
                     } else {
@@ -1644,7 +1773,12 @@ impl App {
                     };
                     let print = ui.add(egui::Button::new(print_text));
                     let print = if self.weasyprint_ready {
-                        print.on_hover_text("Print (⌘P) — native print dialog")
+                        let hint = if cfg!(target_os = "macos") {
+                            "Print (Ctrl+P) — native print dialog"
+                        } else {
+                            "Print (Ctrl+P) — open the PDF viewer"
+                        };
+                        print.on_hover_text(shortcut_hint(hint))
                     } else {
                         print.on_hover_text(
                             "WeasyPrint is not installed — click to set up PDF export",
@@ -1656,18 +1790,20 @@ impl App {
                     ui.separator();
                     let mut mode = self.mode;
                     ui.selectable_value(&mut mode, ViewMode::Preview, "Preview")
-                        .on_hover_text("Rendered preview — full window (⌘⇧P)");
+                        .on_hover_text(shortcut_hint(
+                            "Rendered preview — full window (Ctrl+Shift+P)",
+                        ));
                     ui.selectable_value(&mut mode, ViewMode::Editor, "Edit")
-                        .on_hover_text("Full-window Markdown editor (⌘⇧P)");
+                        .on_hover_text(shortcut_hint("Full-window Markdown editor (Ctrl+Shift+P)"));
                     if mode != self.mode {
                         self.set_mode(mode);
                     }
                     ui.separator();
                     ui.toggle_value(&mut self.outline_open, "Outline")
-                        .on_hover_text("Outline sidebar (⌘⇧O)");
+                        .on_hover_text(shortcut_hint("Outline sidebar (Ctrl+Shift+O)"));
                     if ui
                         .button("Find")
-                        .on_hover_text("Find & replace (⌘F)")
+                        .on_hover_text(shortcut_hint("Find & replace (Ctrl+F)"))
                         .clicked()
                     {
                         self.open_find_bar();
@@ -1675,13 +1811,13 @@ impl App {
                     ui.separator();
                     if ui
                         .add_sized(ZOOM_CONTROL_SIZE, egui::Button::new("A−"))
-                        .on_hover_text("Smaller font (⌘−)")
+                        .on_hover_text(shortcut_hint("Smaller font (Ctrl+−)"))
                         .clicked()
                     {
                         self.set_font_size(-1.0);
                     }
                     // Magnification readout. It is intentionally a button: a
-                    // click restores 100% (the same action as ⌘0).
+                    // click restores 100% (the same action as Ctrl+0).
                     let percent = magnification_percent(self.font_size);
                     if ui
                         .add_sized(
@@ -1693,14 +1829,16 @@ impl App {
                                     .color(palette().muted),
                             ),
                         )
-                        .on_hover_text("Magnification — click to reset to 100% (⌘0)")
+                        .on_hover_text(shortcut_hint(
+                            "Magnification — click to reset to 100% (Ctrl+0)",
+                        ))
                         .clicked()
                     {
                         self.font_size = DEFAULT_FONT_SIZE;
                     }
                     if ui
                         .add_sized(ZOOM_CONTROL_SIZE, egui::Button::new("A+"))
-                        .on_hover_text("Larger font (⌘+)")
+                        .on_hover_text(shortcut_hint("Larger font (Ctrl++)"))
                         .clicked()
                     {
                         self.set_font_size(1.0);
@@ -1717,6 +1855,15 @@ impl App {
                             theme::toggle();
                             apply_theme(ui.ctx());
                             ui.ctx().request_repaint();
+                        }
+                        // About panel (Linux equivalent of the macOS About
+                        // window): icon, version, credits and license.
+                        if ui
+                            .add(egui::Button::new(RichText::new("ⓘ").size(15.0)))
+                            .on_hover_text("About MD-Viewer")
+                            .clicked()
+                        {
+                            self.about_dialog = true;
                         }
                         if self.dirty {
                             ui.label(RichText::new("● unsaved").color(palette().orange));
@@ -1886,12 +2033,16 @@ impl App {
                     );
                     if ui
                         .button("↑")
-                        .on_hover_text("Previous match (⇧⌘G)")
+                        .on_hover_text(shortcut_hint("Previous match (Ctrl+Shift+G)"))
                         .clicked()
                     {
                         self.find_prev();
                     }
-                    if ui.button("↓").on_hover_text("Next match (⌘G)").clicked() {
+                    if ui
+                        .button("↓")
+                        .on_hover_text(shortcut_hint("Next match (Ctrl+G)"))
+                        .clicked()
+                    {
                         self.find_next();
                     }
                     ui.separator();
@@ -2017,12 +2168,12 @@ impl App {
             });
     }
 
-    /// Native-style tab strip below the toolbar.
+    /// Tab strip below the toolbar.
     ///
-    /// macOS window tabs only appear once a second document exists, so the
-    /// strip is hidden for a single tab. When visible, all tabs share the full
+    /// The strip is hidden for a single tab and only appears once a second
+    /// document exists. When visible, all tabs share the full
     /// row width equally; the active tab blends into the content below, and
-    /// each tab has a close button (also ⌘W / middle-click). A dirty tab shows
+    /// each tab has a close button (also Cmd/Ctrl+W / middle-click). A dirty tab shows
     /// a dot after its name.
     fn tab_bar(&mut self, ui: &mut Ui) {
         if !self.tab_bar_visible() {
@@ -2139,7 +2290,7 @@ impl App {
                     if tab_response.middle_clicked() {
                         close = Some(index);
                     }
-                    close_response.on_hover_text("Close tab (⌘W)");
+                    close_response.on_hover_text(shortcut_hint("Close tab (Ctrl+W)"));
                     tab_response.on_hover_text(
                         self.tab_path(index)
                             .map(|p| p.display().to_string())
@@ -2156,17 +2307,11 @@ impl App {
             });
     }
 
-    /// macOS shows the tab bar only with more than one window/tab open.
+    /// App-style tab bar: visible only with more than one tab open.
     fn tab_bar_visible(&self) -> bool {
         self.tabs.len() > 1
     }
 
-    /// Edit mode: the whole window shows a centered, live-styled Markdown
-    /// editor.
-    ///
-    /// The layout mirrors the preview's reading column, so switching modes does
-    /// not change the measure or the vertical position of the text. See
-    /// [`editor_ui`] for the source styling.
     /// Edit mode: the whole window shows a centered, live-styled Markdown
     /// editor.
     ///
@@ -2231,7 +2376,9 @@ impl App {
                     &mut self.preview_line,
                     &mut self.preview_top_line,
                     &mut self.preview_metrics,
-                    self.preview_revision,
+                    self.doc_revision,
+                    &mut self.restore_scroll,
+                    &mut self.scroll_offset,
                 );
                 if let Some(request) = image_click {
                     self.image_viewer = Some(ImageViewer::new(request));
@@ -2255,7 +2402,8 @@ impl App {
     ///
     /// A native window close is intercepted in [`App::guard_window_close`]
     /// while any tab is dirty. With multiple dirty tabs the sheet offers **Save All**; otherwise
-    /// it mirrors the macOS save-changes sheet. Esc is Cancel, Enter is Save.
+    /// it offers **Save** for one tab (like a native save-changes sheet). Esc is
+    /// Cancel, Enter is Save.
     fn show_close_dialog(&mut self, ctx: &egui::Context) {
         if !self.close_dialog {
             return;
@@ -2304,12 +2452,27 @@ impl App {
     ///
     /// WeasyPrint is not bundled. The dialog appears at launch when the binary
     /// is missing (and again if PDF export is attempted), explains the single
-    /// Homebrew command and can re-check without restarting the app.
+    /// install command and can re-check without restarting the app.
     fn show_weasyprint_dialog(&mut self, ctx: &egui::Context) {
         if !self.weasyprint_dialog {
             return;
         }
         let dialog_w = (ctx.content_rect().width() - 200.0).clamp(440.0, 600.0);
+        let install_command = if cfg!(target_os = "macos") {
+            "brew install weasyprint"
+        } else {
+            "sudo apt install weasyprint"
+        };
+        let install_note = if cfg!(target_os = "macos") {
+            "The command uses Homebrew (brew.sh), or the official installer from \
+             weasyprint.org. After installing, press Check again — no restart is needed. \
+             The editor and preview work without WeasyPrint; only PDF export needs it."
+        } else {
+            "The command uses apt from Ubuntu's universe repository (or \
+             `pip install weasyprint` — WeasyPrint 61+). After installing, press \
+             Check again — no restart is needed. The editor and preview work \
+             without WeasyPrint; only PDF export needs it."
+        };
         let mut close = false;
         let mut check = false;
         let modal = egui::Modal::new(egui::Id::unique("weasyprint_onboarding"))
@@ -2343,27 +2506,23 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("brew install weasyprint")
+                                RichText::new(install_command)
                                     .monospace()
                                     .size(14.0)
                                     .color(palette().text),
                             );
                             ui.add_space(8.0);
                             if ui.small_button("Copy").clicked() {
-                                ui.ctx().copy_text("brew install weasyprint".to_owned());
+                                ui.ctx().copy_text(install_command.to_owned());
                             }
                         });
                     });
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new(
-                        "Homebrew (brew.sh) is required. After installing, press Check again \
-                         — no restart is needed. The editor and preview work without WeasyPrint; \
-                         only PDF export needs it.",
-                    )
-                    .size(13.5)
-                    .color(palette().muted)
-                    .line_height(Some(19.0)),
+                    RichText::new(install_note)
+                        .size(13.5)
+                        .color(palette().muted)
+                        .line_height(Some(19.0)),
                 );
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2393,13 +2552,120 @@ impl App {
                 self.set_status("WeasyPrint found — PDF export is ready.", false);
             } else {
                 self.set_status(
-                    "WeasyPrint still not found. Install it with `brew install weasyprint`.",
+                    format!("WeasyPrint still not found. Install it with `{install_command}`."),
                     true,
                 );
             }
         }
         if close {
             self.weasyprint_dialog = false;
+        }
+    }
+
+    /// "About MD-Viewer" panel, shown from the toolbar on every platform.
+    ///
+    /// macOS additionally has the native About menu item (its credits are
+    /// installed by `macos_about`), but this in-app panel keeps both platforms
+    /// consistent.
+    ///
+    /// Shows the app icon, name, version, a short description, the credits
+    /// with a clickable project link and the license — all in a modal that
+    /// closes on the OK button, the backdrop or Esc.
+    fn show_about_dialog(&mut self, ctx: &egui::Context) {
+        if !self.about_dialog {
+            return;
+        }
+        let platform = if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "Linux"
+        };
+        let dialog_w = 440.0;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::unique("about_panel"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(modal_frame())
+            .show(ctx, |ui| {
+                ui.set_width(dialog_w);
+                ui.vertical_centered(|ui| {
+                    // App icon (the embedded 256 px master, cached as texture).
+                    let icon = app_icon_texture(ui.ctx());
+                    ui.add_space(6.0);
+                    ui.add(egui::Image::from_texture(egui::load::SizedTexture::new(
+                        icon.id(),
+                        Vec2::splat(72.0),
+                    )));
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("MD-Viewer")
+                            .font(bold_font(20.0))
+                            .color(palette().text),
+                    );
+                    ui.label(
+                        RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
+                            .size(13.0)
+                            .color(palette().muted),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "A native Markdown editor and viewer for {platform}."
+                        ))
+                        .size(14.0)
+                        .color(palette().text)
+                        .line_height(Some(20.0)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Written in Rust with egui/eframe, wgpu, winit and pulldown-cmark.",
+                        )
+                        .size(12.5)
+                        .color(palette().muted)
+                        .line_height(Some(18.0)),
+                    );
+                });
+                ui.add_space(12.0);
+                hairline(ui);
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Enhanced Markdown File Viewer")
+                            .size(13.0)
+                            .color(palette().text),
+                    );
+                    ui.label(
+                        RichText::new("Project Page: https://github.com/JoergKau")
+                            .size(13.0)
+                            .color(palette().accent),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Copyright © 2026 JoKa · MIT License")
+                            .size(12.0)
+                            .color(palette().muted),
+                    );
+                });
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
+                    if modal_button(ui, "OK", 14.0, true, 90.0).clicked() {
+                        close = true;
+                    }
+                    if modal_button(ui, "Project page", 14.0, false, 130.0).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/JoergKau/Enhanced-Markdown-File-Viewer",
+                        ));
+                    }
+                });
+            });
+
+        if modal.should_close() {
+            close = true;
+        }
+        if close {
+            self.about_dialog = false;
         }
     }
 
@@ -2662,19 +2928,30 @@ impl App {
     }
 }
 
-/// Installs the system fonts used for the UI, with fallbacks.
+/// Installs the system fonts used for the UI, with per-platform fallbacks.
+///
+/// macOS uses **SF Pro**/SF Mono (Helvetica Neue as a fallback); Linux uses
+/// **Ubuntu Sans**/Ubuntu Sans Mono (Noto or DejaVu as fallbacks). The font
+/// files are read from the system at runtime (never bundled), so the app keeps
+/// the native look of each platform without licensing issues. Custom families
+/// (`bold`, `italic`, `bold-italic`) make real bold/italic text possible —
+/// egui's default font has no separate bold face.
+fn install_system_fonts(ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    install_macos_fonts(ctx);
+    #[cfg(not(target_os = "macos"))]
+    install_linux_fonts(ctx);
+}
+
+/// macOS: SF Pro (variable) with SF Mono, falling back to Helvetica Neue.
 ///
 /// * Body text: **SF Pro** (`SFNS.ttf`, a variable font), with real bold and
 ///   italic cuts from `SFNSItalic.ttf`; the optical size is fixed at 17 for
 ///   comfortable reading. Without SF Pro, **Helvetica Neue** (TTC faces 0–3:
 ///   regular/bold/italic/bold-italic) is used.
 /// * Code: **SF Mono**.
-///
-/// The font files are read from the system at runtime (never bundled), so the
-/// app keeps the native macOS look without licensing issues. Custom families
-/// (`bold`, `italic`, `bold-italic`) make real bold/italic text possible —
-/// egui's default font has no separate bold face.
-fn install_system_fonts(ctx: &egui::Context) {
+#[cfg(target_os = "macos")]
+fn install_macos_fonts(ctx: &egui::Context) {
     use egui::epaint::text::VariationCoords;
     use egui::{FontData, FontDefinitions, FontFamily};
 
@@ -2779,12 +3056,335 @@ fn install_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Bold text font (SF Pro, weight 700).
+/// Linux: Ubuntu Sans (variable) with Ubuntu Sans Mono, plus Noto script
+/// fallbacks for CJK, Arabic, Hebrew, Devanagari, Thai, Lao, Tamil and Bengali.
+///
+/// The Latin faces contain none of those scripts, so they are appended after
+/// the main families; bold CJK cuts are inserted directly behind the Latin
+/// bold face so bold text keeps its weight.
+#[cfg(not(target_os = "macos"))]
+fn install_linux_fonts(ctx: &egui::Context) {
+    use egui::epaint::text::VariationCoords;
+    use egui::{FontData, FontDefinitions, FontFamily};
+
+    /// Adds the face `index` of `blob` to the front of `family`. `weight` sets
+    /// the variable-font axes; `None` keeps a static face as it is.
+    fn add_face(
+        fonts: &mut FontDefinitions,
+        blob: &Arc<Vec<u8>>,
+        index: u32,
+        name: &str,
+        family: FontFamily,
+        weight: Option<f32>,
+    ) {
+        let mut data = FontData::from_blob(blob.clone(), index);
+        if let Some(weight) = weight {
+            data.tweak.coords = VariationCoords::new([(b"wght", weight)]);
+        }
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.to_owned());
+    }
+
+    /// Appends `blob` (face `index`) to the *back* of `family` as a fallback.
+    fn add_fallback(
+        fonts: &mut FontDefinitions,
+        blob: &Arc<Vec<u8>>,
+        index: u32,
+        name: &str,
+        family: FontFamily,
+    ) {
+        fonts.font_data.insert(
+            name.to_owned(),
+            Arc::new(FontData::from_blob(blob.clone(), index)),
+        );
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push(name.to_owned());
+    }
+
+    /// Reads the first existing file of `paths`.
+    fn first_existing(paths: &[&str]) -> Option<Arc<Vec<u8>>> {
+        paths
+            .iter()
+            .find_map(|p| std::fs::read(p).ok().map(Arc::new))
+    }
+
+    let mut fonts = FontDefinitions::default();
+
+    // ---- Body text: Ubuntu Sans (variable), then Noto, then DejaVu ------
+    const UBUNTU_SANS: &str = "/usr/share/fonts/truetype/ubuntu/UbuntuSans[wdth,wght].ttf";
+    const UBUNTU_SANS_ITALIC: &str =
+        "/usr/share/fonts/truetype/ubuntu/UbuntuSans-Italic[wdth,wght].ttf";
+    let variable_sans = std::fs::read(UBUNTU_SANS).ok().map(Arc::new);
+    if let Some(sans) = &variable_sans {
+        // One variable file provides every weight: instantiate 400/700.
+        add_face(
+            &mut fonts,
+            sans,
+            0,
+            "ubuntu-sans",
+            FontFamily::Proportional,
+            Some(400.0),
+        );
+        add_face(
+            &mut fonts,
+            sans,
+            0,
+            "ubuntu-sans-bold",
+            FontFamily::Name("bold".into()),
+            Some(700.0),
+        );
+        if let Some(italic) = std::fs::read(UBUNTU_SANS_ITALIC).ok().map(Arc::new) {
+            add_face(
+                &mut fonts,
+                &italic,
+                0,
+                "ubuntu-sans-italic",
+                FontFamily::Name("italic".into()),
+                Some(400.0),
+            );
+            add_face(
+                &mut fonts,
+                &italic,
+                0,
+                "ubuntu-sans-bold-italic",
+                FontFamily::Name("bold-italic".into()),
+                Some(700.0),
+            );
+        }
+    } else {
+        // Static cuts of Noto Sans or DejaVu Sans.
+        let regular = first_existing(&[
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]);
+        let bold = first_existing(&[
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]);
+        let italic = first_existing(&[
+            "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+        ]);
+        let bold_italic = first_existing(&[
+            "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+        ]);
+        if let Some(blob) = &regular {
+            add_face(
+                &mut fonts,
+                blob,
+                0,
+                "noto-sans",
+                FontFamily::Proportional,
+                None,
+            );
+        }
+        if let Some(blob) = &bold {
+            add_face(
+                &mut fonts,
+                blob,
+                0,
+                "noto-sans-bold",
+                FontFamily::Name("bold".into()),
+                None,
+            );
+        }
+        if let Some(blob) = &italic {
+            add_face(
+                &mut fonts,
+                blob,
+                0,
+                "noto-sans-italic",
+                FontFamily::Name("italic".into()),
+                None,
+            );
+        }
+        if let Some(blob) = &bold_italic {
+            add_face(
+                &mut fonts,
+                blob,
+                0,
+                "noto-sans-bold-italic",
+                FontFamily::Name("bold-italic".into()),
+                None,
+            );
+        }
+    }
+
+    // ---- Code: Ubuntu Sans Mono (variable), else DejaVu/Noto Mono -------
+    const UBUNTU_MONO: &str = "/usr/share/fonts/truetype/ubuntu/UbuntuSansMono[wght].ttf";
+    if let Some(mono) = std::fs::read(UBUNTU_MONO).ok().map(Arc::new) {
+        add_face(
+            &mut fonts,
+            &mono,
+            0,
+            "ubuntu-sans-mono",
+            FontFamily::Monospace,
+            Some(400.0),
+        );
+        add_face(
+            &mut fonts,
+            &mono,
+            0,
+            "ubuntu-sans-mono-bold",
+            FontFamily::Monospace,
+            Some(700.0),
+        );
+    } else if let Some(mono) = first_existing(&[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    ]) {
+        add_face(
+            &mut fonts,
+            &mono,
+            0,
+            "dejavu-sans-mono",
+            FontFamily::Monospace,
+            None,
+        );
+    }
+
+    // ---- Script fallbacks, appended after the Latin faces ---------------
+    //
+    // The Noto CJK files are TrueType collections; all regional variants
+    // (JP/KR/SC/TC/HK, faces 0–4) cover complementary glyph sets, and the
+    // shared blob is loaded once regardless of how many faces are used.
+    // In the bold families the *bold* CJK cut comes directly behind the
+    // Latin bold face, so bold CJK text keeps its weight.
+    const PROP: FontFamily = FontFamily::Proportional;
+    let bold_family = FontFamily::Name("bold".into());
+    let italic_family = FontFamily::Name("italic".into());
+    let bold_italic_family = FontFamily::Name("bold-italic".into());
+
+    /// Like [`add_fallback`], but inserts directly behind the Latin face of a
+    /// bold-style family (position 1 instead of the end).
+    fn add_bold_fallback(
+        fonts: &mut FontDefinitions,
+        blob: &Arc<Vec<u8>>,
+        index: u32,
+        name: &str,
+        family: FontFamily,
+    ) {
+        let data = FontData::from_blob(blob.clone(), index);
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        if let Some(list) = fonts.families.get_mut(&family) {
+            list.insert(1.min(list.len()), name.to_owned());
+        }
+    }
+
+    let cjk_regular = first_existing(&["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]);
+    let cjk_bold = first_existing(&["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"]);
+    for index in 0..=4u32 {
+        if let Some(blob) = &cjk_regular {
+            add_fallback(&mut fonts, blob, index, &format!("noto-cjk-{index}"), PROP);
+            add_fallback(
+                &mut fonts,
+                blob,
+                index,
+                &format!("noto-cjk-italic-{index}"),
+                italic_family.clone(),
+            );
+            add_fallback(
+                &mut fonts,
+                blob,
+                index,
+                &format!("noto-cjk-mono-{index}"),
+                FontFamily::Monospace,
+            );
+            // Position 1 = directly behind the Latin bold face; the *bold*
+            // cut is inserted afterwards and therefore wins over it.
+            add_bold_fallback(
+                &mut fonts,
+                blob,
+                index,
+                &format!("noto-cjk-bold-reg-{index}"),
+                bold_family.clone(),
+            );
+            add_bold_fallback(
+                &mut fonts,
+                blob,
+                index,
+                &format!("noto-cjk-bold-italic-reg-{index}"),
+                bold_italic_family.clone(),
+            );
+        }
+        if let Some(blob) = &cjk_bold {
+            add_bold_fallback(
+                &mut fonts,
+                blob,
+                index,
+                &format!("noto-cjk-bold-{index}"),
+                bold_family.clone(),
+            );
+            add_bold_fallback(
+                &mut fonts,
+                blob,
+                index,
+                &format!("noto-cjk-bold-italic-{index}"),
+                bold_italic_family.clone(),
+            );
+        }
+    }
+    let script_fallbacks: &[(&str, &str)] = &[
+        (
+            "noto-arabic",
+            "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
+        ),
+        (
+            "noto-hebrew",
+            "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
+        ),
+        (
+            "noto-devanagari",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        ),
+        (
+            "noto-thai",
+            "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        ),
+        (
+            "noto-lao",
+            "/usr/share/fonts/truetype/noto/NotoSansLao-Regular.ttf",
+        ),
+        (
+            "noto-tamil",
+            "/usr/share/fonts/truetype/noto/NotoSansTamil-Regular.ttf",
+        ),
+        (
+            "noto-bengali",
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+        ),
+    ];
+    for (name, path) in script_fallbacks {
+        if let Some(blob) = std::fs::read(path).ok().map(Arc::new) {
+            for family in [
+                PROP,
+                bold_family.clone(),
+                italic_family.clone(),
+                bold_italic_family.clone(),
+                FontFamily::Monospace,
+            ] {
+                add_fallback(&mut fonts, &blob, 0, &format!("{name}-f{family:?}"), family);
+            }
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+/// Bold text font (SF Pro bold on macOS, Ubuntu Sans bold on Linux).
 fn bold_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("bold".into()))
 }
 
-/// Italic text font (SF Pro Italic).
+/// Italic text font (SF Pro Italic on macOS, Ubuntu Sans italic on Linux).
 fn italic_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("italic".into()))
 }
@@ -3901,17 +4501,17 @@ fn editor_active_lines(
     let b = line_of(range.secondary);
     Some((a.min(b), a.max(b)))
 }
-
-/// Raw Markdown editor for the block that is currently open. Returns `true`
-/// if the text changed.
+/// Raw Markdown editor body. Returns `true` if the text changed.
 ///
-/// The caller places this inside the rich document at the block's position;
-/// the custom layouter styles the source as it is typed. `cursor_key` caches
-/// the status-bar line and column per character index and preview revision.
+/// The editor is the whole window's content in Edit mode. The custom layouter
+/// styles the source as it is typed, so headings, emphasis, code and quotes
+/// read like the preview while every byte remains editable. `cursor_key`
+/// caches the status-bar line and column per character index and preview
+/// revision.
 ///
-/// Keyboard Cmd+X/C/V is handled by egui's `TextEdit`. This function adds a
-/// right-click menu and Ctrl+X/C/V fallbacks so clipboard actions also work
-/// for users who do not use the macOS Cmd shortcuts.
+/// Keyboard Cmd/Ctrl+X/C/V is handled by egui's `TextEdit` (plus explicit
+/// Ctrl fallbacks on macOS). This function adds a right-click menu with the
+/// same clipboard actions.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a distinct piece of editor state"
@@ -4099,25 +4699,40 @@ fn editor_ui(
                         Frame::popup(ui.style()).show(ui, |ui| {
                             ui.set_min_width(160.0);
                             if ui
-                                .add_enabled(menu_has_selection, egui::Button::new("Cut   ⌘X"))
+                                .add_enabled(
+                                    menu_has_selection,
+                                    egui::Button::new(format!("Cut   {}", shortcut_hint("Ctrl+X"))),
+                                )
                                 .clicked()
                             {
                                 action = Some(EditorClipboardAction::Cut);
                                 close_menu = true;
                             }
                             if ui
-                                .add_enabled(menu_has_selection, egui::Button::new("Copy   ⌘C"))
+                                .add_enabled(
+                                    menu_has_selection,
+                                    egui::Button::new(format!(
+                                        "Copy   {}",
+                                        shortcut_hint("Ctrl+C")
+                                    )),
+                                )
                                 .clicked()
                             {
                                 action = Some(EditorClipboardAction::Copy);
                                 close_menu = true;
                             }
-                            if ui.button("Paste   ⌘V").clicked() {
+                            if ui
+                                .button(format!("Paste   {}", shortcut_hint("Ctrl+V")))
+                                .clicked()
+                            {
                                 action = Some(EditorClipboardAction::Paste);
                                 close_menu = true;
                             }
                             ui.separator();
-                            if ui.button("Select All   ⌘A").clicked() {
+                            if ui
+                                .button(format!("Select All   {}", shortcut_hint("Ctrl+A")))
+                                .clicked()
+                            {
                                 action = Some(EditorClipboardAction::SelectAll);
                                 close_menu = true;
                             }
@@ -4142,24 +4757,31 @@ fn editor_ui(
             }
 
             // Ctrl fallbacks: egui-winit maps only Cmd on macOS.
-            let (copy, cut, paste, select_all) = ui.input(|i| {
-                let ctrl = i.modifiers.ctrl && !i.modifiers.command;
-                (
-                    ctrl && i.key_pressed(egui::Key::C),
-                    ctrl && i.key_pressed(egui::Key::X),
-                    ctrl && i.key_pressed(egui::Key::V),
-                    ctrl && i.key_pressed(egui::Key::A),
-                )
-            });
-            if copy {
-                action = Some(EditorClipboardAction::Copy);
-            } else if cut {
-                action = Some(EditorClipboardAction::Cut);
-            } else if paste {
-                action = Some(EditorClipboardAction::Paste);
-            } else if select_all {
-                action = Some(EditorClipboardAction::SelectAll);
+            #[cfg(target_os = "macos")]
+            {
+                let (copy, cut, paste, select_all) = ui.input(|i| {
+                    let ctrl = i.modifiers.ctrl && !i.modifiers.command;
+                    (
+                        ctrl && i.key_pressed(egui::Key::C),
+                        ctrl && i.key_pressed(egui::Key::X),
+                        ctrl && i.key_pressed(egui::Key::V),
+                        ctrl && i.key_pressed(egui::Key::A),
+                    )
+                });
+                if copy {
+                    action = Some(EditorClipboardAction::Copy);
+                } else if cut {
+                    action = Some(EditorClipboardAction::Cut);
+                } else if paste {
+                    action = Some(EditorClipboardAction::Paste);
+                } else if select_all {
+                    action = Some(EditorClipboardAction::SelectAll);
+                }
             }
+
+            // On Linux the clipboard shortcuts (Ctrl+C/X/V/A) are handled
+            // natively by egui's TextEdit; the context menu triggers the same
+            // actions.
 
             match action {
                 Some(EditorClipboardAction::Copy) => {
@@ -4202,97 +4824,107 @@ fn preview_ui(
     preview_line: &mut Option<usize>,
     preview_top_line: &mut usize,
     metrics: &mut PreviewMetrics,
-    revision: u64,
+    doc_revision: u64,
+    restore_offset: &mut Option<f32>,
+    saved_offset: &mut f32,
 ) -> Option<usize> {
     let mut hits: Vec<SourceHit> = Vec::new();
     let virtualize = doc.blocks.len() > VIRTUALIZE_THRESHOLD;
 
-    let output = ScrollArea::vertical()
+    // Tab switches and freshly opened files force the exact saved offset; the
+    // ScrollArea id is shared between tabs, so without this the previous
+    // tab's (or document's) scroll position would leak in.
+    let mut area = ScrollArea::vertical()
         .id_salt("preview_scroll")
-        .auto_shrink([false; 2])
-        .show_viewport(ui, |ui, viewport| {
-            ui.add_space(24.0);
-            preview_column(ui, f, full_width, |ui| {
+        .auto_shrink([false; 2]);
+    if let Some(offset) = restore_offset.take() {
+        area = area.vertical_scroll_offset(offset);
+    }
+
+    let output = area.show_viewport(ui, |ui, viewport| {
+        ui.add_space(24.0);
+        preview_column(ui, f, full_width, |ui| {
+            if virtualize {
+                let width = ui.available_width().max(1.0);
+                let key = PreviewKey {
+                    revision: doc_revision,
+                    width: width.round() as u32,
+                    font: f.to_bits(),
+                    theme: theme::mode() as u8,
+                };
+                if metrics.key != key || metrics.heights.len() != doc.blocks.len() {
+                    metrics.key = key;
+                    metrics.heights = doc
+                        .blocks
+                        .iter()
+                        .map(|block| estimate_block_height(block, f, width))
+                        .collect();
+                }
+            }
+
+            let before_front = ui.cursor().top();
+            render_front_matter(ui, doc, f);
+            let front_height = (ui.cursor().top() - before_front).max(0.0);
+            let mut y = 24.0 + front_height;
+
+            // Scroll to the block containing the requested source line. The
+            // virtual path needs the offset up front; the full path scrolls
+            // to the rendered block after the loop.
+            let target = preview_line.take();
+            if let Some(target) = target.filter(|_| virtualize) {
+                let index =
+                    preview_index_for_line(&doc.block_lines, target).min(metrics.heights.len() - 1);
+                let offset = 24.0 + front_height + metrics.heights[..index].iter().sum::<f32>();
+                let height = metrics.heights[index];
+                let screen_y = ui.clip_rect().top() + (offset - viewport.min.y);
+                ui.scroll_to_rect(
+                    Rect::from_min_size(
+                        egui::pos2(ui.clip_rect().left(), screen_y),
+                        Vec2::new(1.0, height),
+                    ),
+                    Some(Align::Min),
+                );
+            }
+
+            for (index, block) in doc.blocks.iter().enumerate() {
                 if virtualize {
-                    let width = ui.available_width().max(1.0);
-                    let key = PreviewKey {
-                        revision,
-                        width: width.round() as u32,
-                        font: f.to_bits(),
-                        theme: theme::mode() as u8,
-                    };
-                    if metrics.key != key || metrics.heights.len() != doc.blocks.len() {
-                        metrics.key = key;
-                        metrics.heights = doc
-                            .blocks
-                            .iter()
-                            .map(|block| estimate_block_height(block, f, width))
-                            .collect();
-                    }
-                }
-
-                let before_front = ui.cursor().top();
-                render_front_matter(ui, doc, f);
-                let front_height = (ui.cursor().top() - before_front).max(0.0);
-                let mut y = 24.0 + front_height;
-
-                // Scroll to the block containing the requested source line. The
-                // virtual path needs the offset up front; the full path scrolls
-                // to the rendered block after the loop.
-                let target = preview_line.take();
-                if let Some(target) = target.filter(|_| virtualize) {
-                    let index = preview_index_for_line(&doc.block_lines, target)
-                        .min(metrics.heights.len() - 1);
-                    let offset = 24.0 + front_height + metrics.heights[..index].iter().sum::<f32>();
                     let height = metrics.heights[index];
-                    let screen_y = ui.clip_rect().top() + (offset - viewport.min.y);
-                    ui.scroll_to_rect(
-                        Rect::from_min_size(
-                            egui::pos2(ui.clip_rect().left(), screen_y),
-                            Vec2::new(1.0, height),
-                        ),
-                        Some(Align::Min),
-                    );
-                }
-
-                for (index, block) in doc.blocks.iter().enumerate() {
-                    if virtualize {
-                        let height = metrics.heights[index];
-                        if y > viewport.max.y + PREVIEW_OVERSCAN {
-                            ui.add_space(metrics.heights[index..].iter().sum());
-                            break;
-                        }
-                        if y + height < viewport.min.y - PREVIEW_OVERSCAN {
-                            ui.add_space(height);
-                            y += height;
-                            continue;
-                        }
+                    if y > viewport.max.y + PREVIEW_OVERSCAN {
+                        ui.add_space(metrics.heights[index..].iter().sum());
+                        break;
                     }
-                    let rect =
-                        render_top_level(ui, index, block, f, base_dir, image_click, math_cache);
-                    if virtualize {
-                        metrics.heights[index] = rect.height();
-                        y += rect.height();
+                    if y + height < viewport.min.y - PREVIEW_OVERSCAN {
+                        ui.add_space(height);
+                        y += height;
+                        continue;
                     }
-                    hits.push((rect, doc.block_lines.get(index).copied().unwrap_or(1)));
                 }
+                let rect = render_top_level(ui, index, block, f, base_dir, image_click, math_cache);
+                if virtualize {
+                    metrics.heights[index] = rect.height();
+                    y += rect.height();
+                }
+                hits.push((rect, doc.block_lines.get(index).copied().unwrap_or(1)));
+            }
 
-                // Mode switch Editor → Preview: scroll to the block that
-                // contains the editor caret line (the last block starting at
-                // or before it).
-                if let Some(target) = target.filter(|_| !virtualize)
-                    && let Some((rect, _)) = block_at_line(&hits, target)
-                {
-                    ui.scroll_to_rect(rect, Some(Align::Min));
-                }
-                render_footnotes(ui, doc, f, base_dir, image_click, math_cache);
-                ui.add_space(72.0);
-            });
+            // Mode switch Editor → Preview: scroll to the block that
+            // contains the editor caret line (the last block starting at
+            // or before it).
+            if let Some(target) = target.filter(|_| !virtualize)
+                && let Some((rect, _)) = block_at_line(&hits, target)
+            {
+                ui.scroll_to_rect(rect, Some(Align::Min));
+            }
+            render_footnotes(ui, doc, f, base_dir, image_click, math_cache);
+            ui.add_space(72.0);
         });
+    });
 
     if let Some(line) = top_visible_line(&hits, output.inner_rect) {
         *preview_top_line = line;
     }
+    // Remember the exact scroll position so a tab switch can restore it.
+    *saved_offset = output.state.clamped_offset().y;
 
     // Double-click in the preview → the source line the caller should jump to.
     // A single click stays available for links, images and checkboxes.
@@ -4438,7 +5070,8 @@ fn apply_theme(ctx: &egui::Context) {
 /// line length.
 fn preview_column(ui: &mut Ui, f: f32, full_width: bool, add: impl FnOnce(&mut Ui)) {
     // Full preview: keep a proportional side margin (never collapse to zero)
-    // while capping the line length so both full-window modes share a measure.
+    // while capping the line length. Callers that are already inset pass
+    // `full_width = false` and use their available width.
     let max_w = (f * 62.0).clamp(640.0, 1080.0);
     let avail = ui.available_width();
     let (width, left) = if full_width {
@@ -6677,9 +7310,10 @@ fn render_inlines_styled(
 /// Remote-image byte loader backed by the system `curl`.
 ///
 /// `egui_extras`' HTTP loader uses `ureq`, whose non-blocking connect can
-/// return `EBADF` in release builds of the GUI app on macOS (observed both
-/// with and without a VPN). curl ships with macOS, respects the system proxy
-/// and VPN settings, and avoids the whole socket/timeout code path.
+/// return `EBADF` in release builds of the GUI app (observed both with and
+/// without a VPN). curl uses the system resolver and TLS trust store,
+/// respects the system proxy and VPN settings, and avoids the whole
+/// socket/timeout code path.
 ///
 /// Results are cached per URI and fetched on a background thread so the UI
 /// thread never blocks. A failed download is retried after
@@ -6804,11 +7438,25 @@ impl BytesLoader for CurlBytesLoader {
     }
 }
 
-/// Downloads one URL with `/usr/bin/curl` (always present on macOS).
+/// Downloads one URL with `curl` (resolved from `PATH`, falling back to
+/// `/usr/bin/curl`). Returns `None` when no curl binary exists.
 /// True when `url` points at this machine or a link-local address (loopback,
 /// `localhost`, `0.0.0.0`, `169.254.0.0/16` such as cloud metadata endpoints,
 /// `fe80::/10`). Private LAN addresses are allowed, since intranet images are
 /// legitimate. Redirects are followed by curl and are not re-checked.
+/// Resolves the `curl` executable: `PATH` first, then `/usr/bin/curl`.
+/// Desktop launches (`Exec=` of a `.desktop` file) usually have `/usr/bin` on
+/// `PATH`, but the fixed fallback keeps GUI starts via systemd services working.
+fn curl_path() -> Option<PathBuf> {
+    let on_path = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join("curl").is_file()))
+        .unwrap_or(false);
+    if on_path {
+        return Some(PathBuf::from("curl"));
+    }
+    (Path::new("/usr/bin/curl").is_file()).then(|| PathBuf::from("/usr/bin/curl"))
+}
+
 fn is_local_host(url: &str) -> bool {
     let Some((_, rest)) = url.split_once("://") else {
         return false;
@@ -6841,8 +7489,11 @@ fn fetch_with_curl(url: &str) -> Result<CachedBytes, String> {
     if is_local_host(url) {
         return Err("images from this machine are not fetched".into());
     }
+    let Some(curl) = curl_path() else {
+        return Err("curl not found — install it with `sudo apt install curl`".into());
+    };
     let max_bytes = MAX_REMOTE_BYTES.to_string();
-    let output = std::process::Command::new("/usr/bin/curl")
+    let output = std::process::Command::new(&curl)
         .args([
             "--fail",
             "--silent",
@@ -6896,6 +7547,11 @@ const MAX_REMOTE_DIMENSION: u32 = 12_000;
 
 /// Maximum pixel count of a remote raster image (~40 MP).
 const MAX_REMOTE_PIXELS: u64 = 40_000_000;
+
+/// Refuses to decode rasters beyond this many pixels: a decompression-bomb
+/// guard that applies to local files as well. Anything under it is
+/// downscaled to the GPU texture limit, so the extra detail is invisible.
+const MAX_DECODE_PIXELS: u64 = 128_000_000;
 
 /// Rejects image bytes that are too large to load safely: the byte size, and
 /// the pixel size of raster images. SVG sizes are checked by [`svg_size_error`].
@@ -6961,6 +7617,151 @@ fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 type SvgCache = Mutex<HashMap<(String, SizeHint), Result<Arc<egui::ColorImage>, String>>>;
+
+/// Decoded-image cache for [`CappedImageLoader`], keyed by URI and size hint.
+type CappedImageCache = Mutex<HashMap<(String, SizeHint), Result<Arc<egui::ColorImage>, String>>>;
+
+/// Image loader that keeps every texture within the GPU size limit.
+///
+/// `egui_extras`' loaders hand decoded images to egui unchecked: a photo or
+/// an SVG rasterized wider than `max_texture_side` made the wgpu backend
+/// panic with a texture validation error, silently closing the app. This
+/// loader is installed before the stock loaders, decodes the bytes itself and
+/// caps the result: rasters are downscaled to the device limit, SVGs are
+/// rasterized (same `resvg` backend as [`SvgSniffLoader`]) at a fitting size,
+/// and absurd rasters are refused before their pixels are decoded. Payloads it
+/// cannot decode fall through to the stock loaders unchanged.
+#[derive(Default)]
+struct CappedImageLoader {
+    cache: CappedImageCache,
+}
+
+impl ImageLoader for CappedImageLoader {
+    fn id(&self) -> &str {
+        "md_viewer::ui::CappedImageLoader"
+    }
+
+    fn load(&self, ctx: &egui::Context, uri: &str, size_hint: SizeHint) -> ImageLoadResult {
+        let key = (uri.to_owned(), size_hint);
+        if let Some(cached) = self.cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+            return match cached {
+                Ok(image) => Ok(ImagePoll::Ready { image }),
+                Err(err) => Err(LoadError::Loading(err)),
+            };
+        }
+
+        match ctx.try_load_bytes(uri) {
+            Ok(BytesPoll::Pending { size }) => Ok(ImagePoll::Pending { size }),
+            Ok(BytesPoll::Ready { bytes, .. }) => {
+                let result = decode_capped_image(ctx, &bytes, size_hint);
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.insert(key, result.clone());
+                }
+                match result {
+                    Ok(image) => Ok(ImagePoll::Ready { image }),
+                    Err(err) => Err(LoadError::Loading(err)),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn forget(&self, uri: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|(cached_uri, _), _| cached_uri != uri);
+        }
+    }
+
+    fn forget_all(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        self.cache
+            .lock()
+            .map(|cache| {
+                cache
+                    .values()
+                    .filter_map(|r| r.as_ref().ok())
+                    .map(|image| image.pixels.len() * std::mem::size_of::<Color32>())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Decodes image bytes into a texture that fits the GPU's size limit.
+///
+/// Oversized rasters are downscaled, oversized SVGs are rasterized again at
+/// a fitting size, and decode bombs are refused before any pixel is read.
+fn decode_capped_image(
+    ctx: &egui::Context,
+    bytes: &[u8],
+    size_hint: SizeHint,
+) -> Result<Arc<egui::ColorImage>, String> {
+    let max_side = ctx.input(|i| i.max_texture_side).max(1) as f32;
+
+    if looks_like_svg(bytes) {
+        if let Some(error) = svg_size_error(bytes) {
+            return Err(error);
+        }
+        let image =
+            egui_extras::image::load_svg_bytes_with_size(bytes, size_hint, &crate::svg::options())?;
+        let (width, height) = (image.width() as f32, image.height() as f32);
+        let longer = width.max(height).max(1.0);
+        if longer <= max_side {
+            return Ok(Arc::new(image));
+        }
+        // Too large for the GPU: rasterize again at an explicit, capped size.
+        // Round the box up so `maintain_aspect_ratio` treats the long side as
+        // the constraint (a rounded-down short side would shrink the width).
+        let scale = max_side / longer;
+        let width = ((width * scale).floor().max(1.0) as u32).min(max_side as u32);
+        let height = ((height * scale).ceil().max(1.0) as u32).min(max_side as u32);
+        let capped = egui_extras::image::load_svg_bytes_with_size(
+            bytes,
+            SizeHint::Size {
+                width,
+                height,
+                maintain_aspect_ratio: true,
+            },
+            &crate::svg::options(),
+        )?;
+        return Ok(Arc::new(capped));
+    }
+
+    if let Some((width, height)) = raster_dimensions(bytes) {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > MAX_DECODE_PIXELS {
+            return Err(format!(
+                "image is {width}×{height} px ({} megapixels); the limit is {} megapixels",
+                pixels / 1_000_000,
+                MAX_DECODE_PIXELS / 1_000_000
+            ));
+        }
+    }
+
+    let decoded = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
+    let (width, height) = (decoded.width(), decoded.height());
+    let longer = width.max(height) as f32;
+    let decoded = if longer > max_side {
+        // A square box keeps the aspect ratio: only the long side hits the cap.
+        decoded.resize(
+            max_side as u32,
+            max_side as u32,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        decoded
+    };
+    let rgba = decoded.to_rgba8();
+    Ok(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    )))
+}
 
 /// Image loader that rasterizes SVG responses whose URL has no `.svg`
 /// suffix (e.g. `https://img.shields.io/badge/Rust-2024`).
@@ -7094,7 +7895,7 @@ fn render_image(
     let uri = if url.starts_with("data:") {
         data_uri_to_temp_file(url).unwrap_or_else(|| resolve_uri(url, base_dir))
     } else {
-        convert_avif_preview(url, base_dir).unwrap_or_else(|| resolve_uri(url, base_dir))
+        platform_image_uri(url, base_dir)
     };
     let load = ui
         .ctx()
@@ -7437,8 +8238,9 @@ fn render_mermaid(ui: &mut Ui, src: &str, f: f32) {
     ui.add_space(f * 0.55);
 }
 
-/// Mermaid textures kept in egui memory. Edits add a texture
-/// per changed diagram, so the cache is cleared once it reaches this size.
+/// Mermaid textures kept in egui memory. Edits in the live editor add a
+/// texture per changed diagram, so the cache is cleared once it reaches this
+/// size.
 const MERMAID_CACHE_LIMIT: usize = 32;
 
 /// Returns (and caches) the rasterized texture for a Mermaid source.
@@ -7486,6 +8288,69 @@ fn rasterize_mermaid(ctx: &egui::Context, src: &str) -> Option<MermaidTexture> {
         handle,
         size: Vec2::new(raster.width, raster.height),
     })
+}
+
+/// Resolves an image URL to the URI handed to the image loaders.
+///
+/// On macOS AVIF files are converted once to a cached PNG first, because the
+/// pure-Rust image stack cannot decode AVIF without a heavy native decoder;
+/// everywhere else the regular resolver is used.
+#[cfg(target_os = "macos")]
+fn platform_image_uri(url: &str, base_dir: Option<&Path>) -> String {
+    convert_avif_preview(url, base_dir).unwrap_or_else(|| resolve_uri(url, base_dir))
+}
+
+/// Resolves an image URL to the URI handed to the image loaders.
+#[cfg(not(target_os = "macos"))]
+fn platform_image_uri(url: &str, base_dir: Option<&Path>) -> String {
+    resolve_uri(url, base_dir)
+}
+
+/// AVIF files whose `sips` conversion failed. They are not retried on every
+/// frame; the entry is keyed by the output path, which changes with the file's
+/// modification time.
+#[cfg(target_os = "macos")]
+static FAILED_AVIF: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+/// macOS `sips` can decode AVIF (the pure-Rust image stack cannot without a
+/// heavy native decoder). Convert once to a cached PNG in the temp dir; a
+/// failed conversion is not retried for the rest of the session.
+#[cfg(target_os = "macos")]
+fn convert_avif_preview(url: &str, base_dir: Option<&Path>) -> Option<String> {
+    if !url.to_ascii_lowercase().ends_with(".avif") {
+        return None;
+    }
+    let path = resolve_local_path(url, Some(base_dir?));
+    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+    let out = std::env::temp_dir().join(format!(
+        "mdviewer-avif-{:x}.png",
+        hash_key((&path, modified))
+    ));
+    if out.exists() {
+        return Some(file_uri(&out));
+    }
+    if FAILED_AVIF.lock().is_ok_and(|failed| failed.contains(&out)) {
+        return None;
+    }
+    let partial = out.with_extension(format!("png.part{}", std::process::id()));
+    let converted = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "png"])
+        .arg(&path)
+        .arg("--out")
+        .arg(&partial)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+        && std::fs::rename(&partial, &out).is_ok();
+    if !converted {
+        let _ = std::fs::remove_file(&partial);
+        if let Ok(mut failed) = FAILED_AVIF.lock() {
+            failed.insert(out);
+        }
+        return None;
+    }
+    Some(file_uri(&out))
 }
 
 /// Resolves an image URL relative to the document's directory.
@@ -7591,51 +8456,6 @@ fn base64_decode(value: &str) -> Option<Vec<u8>> {
         index += 4;
     }
     Some(out)
-}
-
-/// AVIF files whose `sips` conversion failed. They are not retried on every
-/// frame; the entry is keyed by the output path, which changes with the file's
-/// modification time.
-static FAILED_AVIF: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
-
-/// macOS `sips` can decode AVIF (the pure-Rust image stack cannot without a
-/// heavy native decoder). Convert once to a cached PNG in the temp dir; a
-/// failed conversion is not retried for the rest of the session.
-fn convert_avif_preview(url: &str, base_dir: Option<&Path>) -> Option<String> {
-    if !url.to_ascii_lowercase().ends_with(".avif") {
-        return None;
-    }
-    let path = resolve_local_path(url, Some(base_dir?));
-    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    let out = std::env::temp_dir().join(format!(
-        "mdviewer-avif-{:x}.png",
-        hash_key((&path, modified))
-    ));
-    if out.exists() {
-        return Some(file_uri(&out));
-    }
-    if FAILED_AVIF.lock().is_ok_and(|failed| failed.contains(&out)) {
-        return None;
-    }
-    let partial = out.with_extension(format!("png.part{}", std::process::id()));
-    let converted = std::process::Command::new("/usr/bin/sips")
-        .args(["-s", "format", "png"])
-        .arg(&path)
-        .arg("--out")
-        .arg(&partial)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-        && std::fs::rename(&partial, &out).is_ok();
-    if !converted {
-        let _ = std::fs::remove_file(&partial);
-        if let Ok(mut failed) = FAILED_AVIF.lock() {
-            failed.insert(out);
-        }
-        return None;
-    }
-    Some(file_uri(&out))
 }
 
 /// Syntax-highlighted code blocks, keyed by code, font size and theme. Laying
@@ -7981,6 +8801,31 @@ fn modal_frame() -> Frame {
         .inner_margin(Margin::same(20))
 }
 
+/// The embedded app icon as an egui texture, decoded and cached once per
+/// context (used by the About panel).
+///
+/// The texture is loaded *outside* the `data_mut` closure on purpose:
+/// `load_texture` itself takes the context lock, so calling it while
+/// `data_mut` holds that lock deadlocks the UI thread.
+fn app_icon_texture(ctx: &egui::Context) -> Arc<egui::TextureHandle> {
+    let id = egui::Id::unique("md_viewer_app_icon_texture");
+    if let Some(texture) = ctx.data_mut(|data| data.get_temp::<Arc<egui::TextureHandle>>(id)) {
+        return texture;
+    }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/md-viewer-256.png"))
+        .expect("the bundled app icon must be a valid PNG");
+    let texture = Arc::new(ctx.load_texture(
+        "md-viewer-icon",
+        egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        ),
+        egui::TextureOptions::LINEAR,
+    ));
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
 /// Draws a 1 px horizontal rule across the available width.
 fn hairline(ui: &mut Ui) {
     let (rect, _) =
@@ -8127,6 +8972,28 @@ fn remove_stale_print_files(dir: &Path, max_age: Duration) {
     }
 }
 
+/// Opens `path` with the desktop's default PDF application (xdg-open) so the
+/// user can print it from there.
+///
+/// xdg-open is freedesktop standard on every Ubuntu desktop; it launches the
+/// viewer asynchronously and returns immediately, so the app stays responsive.
+/// The directory of `path` is inherited, which matters for relative resources.
+/// (macOS uses the native PDFKit print dialog through `macos_print` instead.)
+#[cfg(not(target_os = "macos"))]
+fn open_with_xdg(path: &Path) -> Result<(), String> {
+    match std::process::Command::new("xdg-open")
+        .arg(path)
+        .current_dir(path.parent().unwrap_or(Path::new("/")))
+        .spawn()
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err("xdg-open not found — install the xdg-utils package".to_string())
+        }
+        Err(e) => Err(format!("could not open the PDF: {e}")),
+    }
+}
+
 /// Character index (as used by egui's `TextEdit`) at the start of `line`.
 ///
 /// `line` is 1-based and clamped to the document length.
@@ -8177,16 +9044,18 @@ impl eframe::App for App {
 
         self.guard_window_close(&ctx);
 
-        // While a modal is open it owns the input: no document shortcuts and
-        // no view changes behind it.
+        // While a modal is open it owns the input: no document shortcuts, no
+        // split/view changes behind it.
         if self.image_viewer.is_none()
             && !self.close_dialog
             && !self.weasyprint_dialog
+            && !self.about_dialog
             && self.pending_tab_close.is_none()
         {
             self.handle_shortcuts(&ctx);
         }
         self.handle_dropped_files(&ctx);
+        #[cfg(target_os = "macos")]
         self.handle_macos_open();
         self.poll_export(&ctx);
         self.sync_window_title(&ctx);
@@ -8218,6 +9087,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(STATUS_DURATION.saturating_sub(at.elapsed()));
         }
         self.show_image_viewer(&ctx);
+        self.show_about_dialog(&ctx);
         self.show_close_dialog(&ctx);
         self.show_tab_close_dialog(&ctx);
         self.show_weasyprint_dialog(&ctx);
@@ -8260,6 +9130,8 @@ mod render_smoke_tests {
         let mut preview_line = None;
         let mut preview_top_line = 1usize;
         let mut metrics = PreviewMetrics::default();
+        let mut restore_scroll = None;
+        let mut scroll_offset = 0.0f32;
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -8283,6 +9155,8 @@ mod render_smoke_tests {
                     &mut preview_top_line,
                     &mut metrics,
                     0,
+                    &mut restore_scroll,
+                    &mut scroll_offset,
                 );
             });
         });
@@ -8507,7 +9381,10 @@ mod tab_tests {
             image_viewer: None,
             math_cache: MathCache::default(),
             preview_revision: 1,
+            doc_revision: 1,
             preview_metrics: PreviewMetrics::default(),
+            scroll_offset: 0.0,
+            restore_scroll: None,
             jump_line: None,
             preview_line: None,
             preview_top_line: 1,
@@ -8515,6 +9392,7 @@ mod tab_tests {
             weasyprint_dialog: false,
             weasyprint_ready: false,
             open_glue_installed: false,
+            about_dialog: false,
         };
         app.store_active();
         app
@@ -8553,6 +9431,113 @@ mod tab_tests {
         app.close_tab(0);
         assert_eq!(app.tabs.len(), 1);
         assert!(!app.tab_bar_visible());
+    }
+
+    /// Finds the center of the first text shape containing `needle`.
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    if out.is_none() && text.galley.text().contains(needle) {
+                        *out = Some(text.pos + text.galley.size() / 2.0);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = None;
+        for clipped in shapes {
+            walk(&clipped.shape, needle, &mut out);
+        }
+        out
+    }
+
+    /// Collects every painted text run.
+    fn all_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+        fn walk(shape: &egui::Shape, out: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    out.push_str(text.galley.text());
+                    out.push('\n');
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Clicking the toolbar's About button must open the About panel, and the
+    /// panel must stay open (it is a modal, not a one-frame flash).
+    #[test]
+    fn about_button_opens_the_about_panel() {
+        fn run(ctx: &egui::Context, app: &mut App, raw: egui::RawInput) -> egui::FullOutput {
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.toolbar(ui);
+                app.show_about_dialog(ui.ctx());
+            });
+            // The About icon allocates a texture; the deltas must be consumed.
+            out.textures_delta.clear();
+            out
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 860.0),
+            )),
+            ..Default::default()
+        };
+
+        // Frame 1: layout the toolbar and find the About button.
+        let out = run(&ctx, &mut app, raw.clone());
+        let pos = find_text_center(&out.shapes, "ⓘ")
+            .expect("the About button (ⓘ) must be painted in the toolbar");
+
+        // Frame 2: press on it. Frame 3: release (click).
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        run(&ctx, &mut app, raw.clone());
+        raw.events.clear();
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        let _release_frame = run(&ctx, &mut app, raw.clone());
+
+        assert!(app.about_dialog, "clicking ⓘ must open the About panel");
+        // Frame 4: the modal must be painted and stay open (no same-frame
+        // close, no one-frame flash).
+        let out = run(&ctx, &mut app, raw.clone());
+        assert!(app.about_dialog, "the About panel must stay open");
+        let painted = all_text(&out.shapes);
+        assert!(
+            painted.contains("Version") && painted.contains("Enhanced Markdown File Viewer"),
+            "the About panel must be painted:\n{painted}"
+        );
+        assert!(painted.contains("MIT License"));
     }
 
     #[test]
@@ -8861,170 +9846,6 @@ mod tab_tests {
         });
         app.load_tab(TabState::blank());
         assert_eq!(app.jump_line, None);
-    }
-}
-
-#[cfg(test)]
-mod editor_style_tests {
-    use super::*;
-
-    /// Format of the first section that contains `needle`.
-    fn format_at<'a>(job: &'a egui::text::LayoutJob, needle: &str) -> &'a TextFormat {
-        let start = job.text.find(needle).expect("needle in editor text");
-        job.sections
-            .iter()
-            .find(|section| section.byte_range.start.0 <= start && start < section.byte_range.end.0)
-            .map(|section| &section.format)
-            .unwrap_or_else(|| panic!("no format for {needle}"))
-    }
-
-    #[test]
-    fn editor_layout_covers_the_source_exactly() {
-        let text = "# Title\n\n**bold** and *italic* and `code`\n\n\
-                    > quote\n\n- [x] done\n\n```rust\nfn main() {}\n```\n\n\
-                    | a | b |\n| --- | --- |\n";
-        let job = markdown_editor_job(text, 16.0, None);
-        assert_eq!(job.text, text);
-        assert_eq!(job.sections.first().unwrap().byte_range.start.0, 0);
-        assert_eq!(job.sections.last().unwrap().byte_range.end.0, text.len());
-        for pair in job.sections.windows(2) {
-            assert_eq!(
-                pair[0].byte_range.end, pair[1].byte_range.start,
-                "editor sections must tile the text without gaps"
-            );
-        }
-    }
-
-    #[test]
-    fn editor_styles_headings_emphasis_code_and_quotes() {
-        let text = "# Title\n\n**bold** *italic* ~~gone~~ `code`\n\n> quote\n\n\
-                    ```rust\nfn main() {}\n```\n";
-        let job = markdown_editor_job(text, 16.0, None);
-
-        let heading = format_at(&job, "Title");
-        assert!(heading.font_id.size > 16.0, "heading is larger");
-        assert_ne!(
-            heading.font_id.family,
-            egui::FontFamily::Proportional,
-            "heading uses the bold face"
-        );
-
-        let bold = format_at(&job, "bold");
-        assert_ne!(bold.font_id.family, egui::FontFamily::Proportional);
-        assert_ne!(
-            format_at(&job, "italic").font_id.family,
-            egui::FontFamily::Proportional,
-            "italic uses the italic face"
-        );
-        assert_ne!(format_at(&job, "gone").strikethrough, Stroke::NONE);
-        assert_eq!(
-            format_at(&job, "code").font_id.family,
-            egui::FontFamily::Monospace
-        );
-        assert_eq!(
-            format_at(&job, "fn main").font_id.family,
-            egui::FontFamily::Monospace,
-            "fenced code is monospace"
-        );
-        assert_eq!(format_at(&job, "quote").color, palette().muted);
-    }
-
-    #[test]
-    fn editor_markers_are_dimmer_than_prose() {
-        let job = markdown_editor_job("# Title\n", 16.0, Some((0, 0)));
-        assert_eq!(format_at(&job, "#").color, palette().faint);
-        assert_eq!(format_at(&job, "Title").color, palette().text);
-    }
-
-    #[test]
-    fn editor_hides_markers_the_caret_is_not_on() {
-        let hidden = markdown_editor_job("**bold** plain\n", 16.0, None);
-        assert_eq!(format_at(&hidden, "**").color, Color32::TRANSPARENT);
-        assert!(format_at(&hidden, "**").font_id.size < 2.0);
-
-        let active = markdown_editor_job("**bold** plain\n", 16.0, Some((0, 0)));
-        assert_eq!(format_at(&active, "**").color, palette().faint);
-    }
-
-    #[test]
-    fn inactive_code_fences_collapse() {
-        let job = markdown_editor_job("```rust\nfn main() {}\n```\n", 16.0, None);
-        // The opening fence keeps header height for the card's language label;
-        // the closing fence collapses completely.
-        assert_eq!(format_at(&job, "```rust").line_height, Some(32.0));
-        assert_eq!(
-            format_at(&job, "fn main").font_id.family,
-            egui::FontFamily::Monospace
-        );
-
-        let active = markdown_editor_job("```rust\nfn main() {}\n```\n", 16.0, Some((0, 0)));
-        assert_eq!(format_at(&active, "```rust").color, palette().faint);
-    }
-
-    #[test]
-    fn a_lone_leading_rule_is_not_front_matter() {
-        let job = markdown_editor_job("---\n\nbody\n", 16.0, None);
-        assert_eq!(format_at(&job, "body").color, palette().text);
-    }
-
-    #[test]
-    fn closing_emphasis_marker_returns_to_plain_text() {
-        let job = markdown_editor_job("**bold** plain\n", 16.0, None);
-        assert_ne!(
-            format_at(&job, "bold").font_id.family,
-            egui::FontFamily::Proportional
-        );
-        let plain = format_at(&job, "plain");
-        assert_eq!(plain.font_id.family, egui::FontFamily::Proportional);
-        assert_eq!(plain.color, palette().text);
-    }
-
-    #[test]
-    fn editor_galley_lays_out_every_line() {
-        let ctx = egui::Context::default();
-        apply_theme(&ctx);
-        install_system_fonts(&ctx);
-        let mut text =
-            "# Title\n\nFirst paragraph.\n\n## Second\n\n- one\n- two\n\nClosing paragraph.\n"
-                .to_string();
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                egui::Pos2::ZERO,
-                Vec2::new(900.0, 700.0),
-            )),
-            ..Default::default()
-        };
-        let mut laid_out = None;
-        let mut output = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let mut job = markdown_editor_job(buffer.as_str(), 16.0, None);
-                    job.wrap.max_width = wrap_width;
-                    ui.fonts_mut(|fonts| fonts.layout_job(job))
-                };
-                let out = egui::TextEdit::multiline(&mut text)
-                    .font(FontId::proportional(16.0))
-                    .frame(Frame::NONE)
-                    .layouter(&mut layouter)
-                    .show(ui);
-                laid_out = Some((
-                    out.galley.text().to_string(),
-                    out.galley.size(),
-                    out.response.rect.height(),
-                ));
-            });
-        });
-        output.textures_delta.clear();
-        let (galley_text, size, widget_height) = laid_out.expect("editor galley");
-        assert_eq!(galley_text, text);
-        assert!(
-            size.y > 150.0,
-            "the editor galley should contain all lines, was {size:?}"
-        );
-        assert!(
-            widget_height > 150.0,
-            "the text widget should allocate the full galley, was {widget_height}"
-        );
     }
 }
 
@@ -9355,6 +10176,8 @@ mod jump_tests {
         let mut preview_line = None;
         let mut preview_top_line = 1usize;
         let mut preview_metrics = PreviewMetrics::default();
+        let mut restore_scroll = None;
+        let mut scroll_offset = 0.0f32;
 
         // Press, release, press, release within the double-click delay.
         for (pressed, time) in [(true, 0.0), (false, 0.05), (true, 0.10), (false, 0.15)] {
@@ -9384,6 +10207,8 @@ mod jump_tests {
                         &mut preview_top_line,
                         &mut preview_metrics,
                         0,
+                        &mut restore_scroll,
+                        &mut scroll_offset,
                     ) {
                         source_jump = Some(line);
                     }
@@ -9477,5 +10302,509 @@ mod zoom_tests {
         assert_eq!(magnification_percent(DEFAULT_FONT_SIZE * 2.0), 200.0);
         assert_eq!(magnification_percent(MIN_FONT_SIZE), 56.0);
         assert_eq!(magnification_percent(MAX_FONT_SIZE), 225.0);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    /// Wheel input over the middle of a 1200×850 window.
+    ///
+    /// egui's content-move convention: a negative `delta.y` scrolls the
+    /// viewport deeper into the document.
+    fn wheel_input(frame: usize, scroll: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1200.0, 850.0),
+            )),
+            events: {
+                let mut events = vec![egui::Event::PointerMoved(egui::Pos2::new(600.0, 400.0))];
+                if scroll != 0.0 {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -scroll),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: Default::default(),
+                    });
+                }
+                events
+            },
+            time: Some(frame as f64 / 60.0),
+            ..Default::default()
+        }
+    }
+
+    /// A headless context with the app theme and system fonts installed.
+    fn test_context() -> egui::Context {
+        theme::set_mode(theme::Mode::Dark);
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        install_system_fonts(&ctx);
+        ctx
+    }
+
+    /// A document with `sections` heading+paragraph sections.
+    fn generated_document(sections: usize) -> Document {
+        let mut markdown = String::new();
+        for i in 0..sections {
+            markdown.push_str(&format!(
+                "## Heading {i}\n\nParagraph {i} with enough text to give the block a stable height.\n\n"
+            ));
+        }
+        parser::parse(&markdown)
+    }
+
+    /// Per-tab preview state for the harness: the fields [`App`] keeps for the
+    /// active tab and [`TabState`] saves.
+    #[derive(Default)]
+    struct PreviewTab {
+        preview_line: Option<usize>,
+        preview_top_line: usize,
+        scroll_offset: f32,
+        metrics: PreviewMetrics,
+        restore_scroll: Option<f32>,
+        image_click: Option<ImageRequest>,
+        math_cache: MathCache,
+    }
+
+    impl PreviewTab {
+        /// Renders one preview frame, saving the scroll offset like the real
+        /// app does on every frame.
+        fn frame(&mut self, ctx: &egui::Context, doc: &Document, scroll: f32, frame_no: usize) {
+            let mut output = ctx.run_ui(wheel_input(frame_no, scroll), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    preview_ui(
+                        ui,
+                        doc,
+                        16.0,
+                        None,
+                        true,
+                        &mut self.image_click,
+                        &mut self.math_cache,
+                        &mut self.preview_line,
+                        &mut self.preview_top_line,
+                        &mut self.metrics,
+                        1,
+                        &mut self.restore_scroll,
+                        &mut self.scroll_offset,
+                    );
+                });
+            });
+            output.shapes.clear();
+            output.textures_delta.clear();
+        }
+    }
+
+    /// Sanity check for the wheel-input helper: a bare ScrollArea scrolls.
+    #[test]
+    fn plain_scroll_area_wheels_headlessly() {
+        let ctx = test_context();
+        let mut offset = 0.0;
+        for frame in 0..20 {
+            let mut output = ctx.run_ui(wheel_input(frame, 240.0), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let area =
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false; 2])
+                            .show(ui, |ui| {
+                                ui.add_space(5_000.0);
+                            });
+                    offset = area.state.clamped_offset().y;
+                });
+            });
+            output.shapes.clear();
+            output.textures_delta.clear();
+        }
+        assert!(offset > 0.0, "a plain ScrollArea should respond to wheels");
+    }
+
+    /// The preview must scroll on wheel input (small, non-virtualized document).
+    #[test]
+    fn preview_scrolls_small_document_headlessly() {
+        let ctx = test_context();
+        let doc = generated_document(100);
+        let mut tab = PreviewTab::default();
+        for frame in 0..60 {
+            tab.frame(&ctx, &doc, 240.0, frame);
+        }
+        assert!(
+            tab.preview_top_line > 10,
+            "preview did not scroll: top line {}",
+            tab.preview_top_line
+        );
+        assert!(tab.scroll_offset > 0.0);
+    }
+
+    /// The virtualized path (large documents) must scroll too, without
+    /// panicking while blocks are measured and rendered on the fly.
+    #[test]
+    fn preview_scrolls_virtualized_document_headlessly() {
+        let ctx = test_context();
+        let doc = generated_document(300);
+        assert!(doc.blocks.len() > VIRTUALIZE_THRESHOLD);
+        let mut tab = PreviewTab::default();
+        for frame in 0..80 {
+            tab.frame(&ctx, &doc, 600.0, frame);
+        }
+        assert!(
+            tab.preview_top_line > 50,
+            "virtualized preview did not scroll: top line {}",
+            tab.preview_top_line
+        );
+        assert!(tab.scroll_offset > 0.0);
+        assert_eq!(tab.metrics.heights.len(), doc.blocks.len());
+    }
+
+    /// Switching tabs must restore each tab's exact scroll offset. The
+    /// ScrollArea id is shared between tabs, so [`preview_ui`] needs the
+    /// explicit override that [`App::load_tab`] requests.
+    #[test]
+    fn tab_switch_preserves_preview_offset_and_position() {
+        let ctx = test_context();
+        let big_doc = generated_document(300);
+        let small_doc = parser::parse("# Small\n\nbody text\n");
+        let mut big = PreviewTab::default();
+        let mut small = PreviewTab::default();
+
+        // Scroll deep into the big (virtualized) document.
+        for frame in 0..80 {
+            big.frame(&ctx, &big_doc, 600.0, frame);
+        }
+        let saved_offset = big.scroll_offset;
+        let saved_top = big.preview_top_line;
+        assert!(saved_offset > 0.0, "the big document did not scroll");
+        assert!(
+            saved_top > 50,
+            "expected to be deep in the document, at line {saved_top}"
+        );
+
+        // Switch to the small tab and back. `App::load_tab` copies the saved
+        // offset into `restore_scroll`; the shared ScrollArea id would
+        // otherwise leave the small tab's offset in place.
+        big.restore_scroll = Some(big.scroll_offset);
+        small.restore_scroll = Some(small.scroll_offset);
+        small.frame(&ctx, &small_doc, 0.0, 100);
+        big.frame(&ctx, &big_doc, 0.0, 101);
+
+        assert!(
+            (big.scroll_offset - saved_offset).abs() < 1.0,
+            "scroll offset changed across a tab switch: {saved_offset} -> {}",
+            big.scroll_offset
+        );
+        assert_eq!(
+            big.preview_top_line, saved_top,
+            "reading position lost after switching tabs"
+        );
+    }
+
+    /// Prose between two `$` characters parses as one giant inline formula
+    /// (this is what happened in the crashing document). Even when it is
+    /// short enough for the length cap, typesetting it produces a raster
+    /// wider than any GPU texture, so it must fall back to source text.
+    #[test]
+    fn prose_between_dollars_falls_back_to_source() {
+        let prose = "The quick brown fox jumps over the lazy dog. ".repeat(15);
+        assert!(prose.chars().count() > 500 && prose.chars().count() <= MAX_FORMULA_CHARS);
+        // No space adjacent to either `$`, like the interpolated strings in
+        // the crashing document (a space there would stop the math parser).
+        let markdown = format!("Throw new Error(${}$);\n", prose.trim_end());
+        let doc = parser::parse(&markdown);
+        let mut math: Option<String> = None;
+        for block in &doc.blocks {
+            if let parser::Block::Paragraph(inlines) = block {
+                for inline in inlines {
+                    if let parser::Inline::Math { tex, .. } = inline {
+                        math = Some(tex.clone());
+                    }
+                }
+            }
+        }
+        let tex = math.expect("the paragraph with two `$` signs should produce inline math");
+
+        // Reproduce the app's raster settings (Retina pixels-per-point and
+        // the default font size): the typeset bitmap is many thousands of
+        // pixels wide.
+        let font = latex_rust::MathFont::stix_two_math().expect("STIX font");
+        let mut options = latex_rust::PngOptions::new();
+        options.font_size_pt = latex_rust::Dim::from_i64(16);
+        options.dpi = latex_rust::Dim::from_i64(144);
+        let png = latex_rust::latex_to_png(&tex, &font, &options)
+            .expect("prose should typeset as a very wide formula");
+        let raster = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert!(
+            raster.width() > 8192,
+            "test formula is not wide enough ({} px)",
+            raster.width()
+        );
+
+        let ctx = test_context();
+        ctx.set_pixels_per_point(2.0);
+        let mut cache = MathCache::default();
+        assert!(
+            cache.texture(&ctx, &tex, 16.0, false).is_none(),
+            "oversized formula must fall back to source"
+        );
+    }
+
+    /// Very long runs are rejected before typesetting (they are almost always
+    /// mis-detected math) and shown as source text.
+    #[test]
+    fn long_math_runs_fall_back_to_source() {
+        let tex = "a+".repeat(MAX_FORMULA_CHARS);
+        assert!(tex.chars().count() > MAX_FORMULA_CHARS);
+        let ctx = test_context();
+        let mut cache = MathCache::default();
+        assert!(cache.texture(&ctx, &tex, 16.0, false).is_none());
+    }
+
+    /// A typesetting-valid formula that rasterizes wider than the texture
+    /// limit must be rejected as well (the length cap alone is not enough).
+    #[test]
+    fn formula_wider_than_texture_limit_falls_back_to_source() {
+        let tex = "m".repeat(600);
+        assert!(tex.chars().count() <= MAX_FORMULA_CHARS);
+
+        // Prove the test formula really is wider than the default 2048 px
+        // headless texture limit, so a passing cache check is meaningful.
+        let font = latex_rust::MathFont::stix_two_math().expect("STIX font");
+        let mut options = latex_rust::PngOptions::new();
+        options.font_size_pt = latex_rust::Dim::from_i64(16);
+        options.dpi = latex_rust::Dim::from_i64(72);
+        let png = latex_rust::latex_to_png(&tex, &font, &options).expect("typeset wide formula");
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert!(
+            image.width() > 2048,
+            "test formula is not wide enough ({} px)",
+            image.width()
+        );
+
+        let ctx = test_context();
+        let mut cache = MathCache::default();
+        assert!(
+            cache.texture(&ctx, &tex, 16.0, false).is_none(),
+            "a formula wider than the texture limit must not be uploaded"
+        );
+        // Ordinary formulas still render.
+        assert!(cache.texture(&ctx, "x + 1", 16.0, false).is_some());
+    }
+
+    /// Raster images larger than the GPU texture limit are downscaled by
+    /// [`decode_capped_image`] instead of crashing the wgpu backend.
+    #[test]
+    fn oversized_raster_images_are_downscaled() {
+        let ctx = test_context();
+        let png = {
+            let image = image::RgbaImage::from_pixel(9_000, 40, image::Rgba([255, 255, 255, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let decoded = decode_capped_image(&ctx, &png, SizeHint::default()).unwrap();
+        assert_eq!(decoded.width(), 2048, "the long side should be capped");
+        assert!(decoded.height() <= 10, "aspect ratio should be kept");
+    }
+
+    /// SVGs larger than the texture limit are re-rasterized at a fitting size.
+    #[test]
+    fn oversized_svg_images_are_capped() {
+        let ctx = test_context();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="9000" height="100">
+            <rect width="9000" height="100" fill="#888888"/></svg>"##;
+        let decoded = decode_capped_image(&ctx, svg, SizeHint::default()).unwrap();
+        assert!(
+            (2000..=2048).contains(&decoded.width()),
+            "the long side should be capped, got {}",
+            decoded.width()
+        );
+        assert!(
+            (22..=24).contains(&decoded.height()),
+            "aspect ratio should be kept, got {}",
+            decoded.height()
+        );
+    }
+
+    /// Images that fit the limit pass through without resampling.
+    #[test]
+    fn small_images_pass_through_unchanged() {
+        let ctx = test_context();
+        let png = {
+            let image = image::RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let decoded = decode_capped_image(&ctx, &png, SizeHint::default()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (64, 64));
+    }
+}
+
+#[cfg(test)]
+mod editor_style_tests {
+    use super::*;
+
+    /// Format of the first section that contains `needle`.
+    fn format_at<'a>(job: &'a egui::text::LayoutJob, needle: &str) -> &'a TextFormat {
+        let start = job.text.find(needle).expect("needle in editor text");
+        job.sections
+            .iter()
+            .find(|section| section.byte_range.start.0 <= start && start < section.byte_range.end.0)
+            .map(|section| &section.format)
+            .unwrap_or_else(|| panic!("no format for {needle}"))
+    }
+
+    #[test]
+    fn editor_layout_covers_the_source_exactly() {
+        let text = "# Title\n\n**bold** and *italic* and `code`\n\n\
+                    > quote\n\n- [x] done\n\n```rust\nfn main() {}\n```\n\n\
+                    | a | b |\n| --- | --- |\n";
+        let job = markdown_editor_job(text, 16.0, None);
+        assert_eq!(job.text, text);
+        assert_eq!(job.sections.first().unwrap().byte_range.start.0, 0);
+        assert_eq!(job.sections.last().unwrap().byte_range.end.0, text.len());
+        for pair in job.sections.windows(2) {
+            assert_eq!(
+                pair[0].byte_range.end, pair[1].byte_range.start,
+                "editor sections must tile the text without gaps"
+            );
+        }
+    }
+
+    #[test]
+    fn editor_styles_headings_emphasis_code_and_quotes() {
+        let text = "# Title\n\n**bold** *italic* ~~gone~~ `code`\n\n> quote\n\n\
+                    ```rust\nfn main() {}\n```\n";
+        let job = markdown_editor_job(text, 16.0, None);
+
+        let heading = format_at(&job, "Title");
+        assert!(heading.font_id.size > 16.0, "heading is larger");
+        assert_ne!(
+            heading.font_id.family,
+            egui::FontFamily::Proportional,
+            "heading uses the bold face"
+        );
+
+        let bold = format_at(&job, "bold");
+        assert_ne!(bold.font_id.family, egui::FontFamily::Proportional);
+        assert_ne!(
+            format_at(&job, "italic").font_id.family,
+            egui::FontFamily::Proportional,
+            "italic uses the italic face"
+        );
+        assert_ne!(format_at(&job, "gone").strikethrough, Stroke::NONE);
+        assert_eq!(
+            format_at(&job, "code").font_id.family,
+            egui::FontFamily::Monospace
+        );
+        assert_eq!(
+            format_at(&job, "fn main").font_id.family,
+            egui::FontFamily::Monospace,
+            "fenced code is monospace"
+        );
+        assert_eq!(format_at(&job, "quote").color, palette().muted);
+    }
+
+    #[test]
+    fn editor_markers_are_dimmer_than_prose() {
+        let job = markdown_editor_job("# Title\n", 16.0, Some((0, 0)));
+        assert_eq!(format_at(&job, "#").color, palette().faint);
+        assert_eq!(format_at(&job, "Title").color, palette().text);
+    }
+
+    #[test]
+    fn editor_hides_markers_the_caret_is_not_on() {
+        let hidden = markdown_editor_job("**bold** plain\n", 16.0, None);
+        assert_eq!(format_at(&hidden, "**").color, Color32::TRANSPARENT);
+        assert!(format_at(&hidden, "**").font_id.size < 2.0);
+
+        let active = markdown_editor_job("**bold** plain\n", 16.0, Some((0, 0)));
+        assert_eq!(format_at(&active, "**").color, palette().faint);
+    }
+
+    #[test]
+    fn inactive_code_fences_collapse() {
+        let job = markdown_editor_job("```rust\nfn main() {}\n```\n", 16.0, None);
+        // The opening fence keeps header height for the card's language label;
+        // the closing fence collapses completely.
+        assert_eq!(format_at(&job, "```rust").line_height, Some(32.0));
+        assert_eq!(
+            format_at(&job, "fn main").font_id.family,
+            egui::FontFamily::Monospace
+        );
+
+        let active = markdown_editor_job("```rust\nfn main() {}\n```\n", 16.0, Some((0, 0)));
+        assert_eq!(format_at(&active, "```rust").color, palette().faint);
+    }
+
+    #[test]
+    fn a_lone_leading_rule_is_not_front_matter() {
+        let job = markdown_editor_job("---\n\nbody\n", 16.0, None);
+        assert_eq!(format_at(&job, "body").color, palette().text);
+    }
+
+    #[test]
+    fn closing_emphasis_marker_returns_to_plain_text() {
+        let job = markdown_editor_job("**bold** plain\n", 16.0, None);
+        assert_ne!(
+            format_at(&job, "bold").font_id.family,
+            egui::FontFamily::Proportional
+        );
+        let plain = format_at(&job, "plain");
+        assert_eq!(plain.font_id.family, egui::FontFamily::Proportional);
+        assert_eq!(plain.color, palette().text);
+    }
+
+    #[test]
+    fn editor_galley_lays_out_every_line() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        install_system_fonts(&ctx);
+        let mut text =
+            "# Title\n\nFirst paragraph.\n\n## Second\n\n- one\n- two\n\nClosing paragraph.\n"
+                .to_string();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut laid_out = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let mut job = markdown_editor_job(buffer.as_str(), 16.0, None);
+                    job.wrap.max_width = wrap_width;
+                    ui.fonts_mut(|fonts| fonts.layout_job(job))
+                };
+                let out = egui::TextEdit::multiline(&mut text)
+                    .font(FontId::proportional(16.0))
+                    .frame(Frame::NONE)
+                    .layouter(&mut layouter)
+                    .show(ui);
+                laid_out = Some((
+                    out.galley.text().to_string(),
+                    out.galley.size(),
+                    out.response.rect.height(),
+                ));
+            });
+        });
+        output.textures_delta.clear();
+        let (galley_text, size, widget_height) = laid_out.expect("editor galley");
+        assert_eq!(galley_text, text);
+        assert!(
+            size.y > 150.0,
+            "the editor galley should contain all lines, was {size:?}"
+        );
+        assert!(
+            widget_height > 150.0,
+            "the text widget should allocate the full galley, was {widget_height}"
+        );
     }
 }

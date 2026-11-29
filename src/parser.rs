@@ -42,8 +42,8 @@
 //!
 //! * **Progress guarantee:** every loop in [`Walker`] must either advance
 //!   `pos` or leave the loop on each iteration. A cursor that moves backwards
-//!   causes an infinite loop with memory explosion (historically: a
-//!   macOS-Jetsam OOM). The relevant places are [`Walker::blocks`] (the
+//!   causes an infinite loop with memory explosion (historically: an OOM
+//!   kill). The relevant places are [`Walker::blocks`] (the
 //!   stray-inline branch explicitly checks progress) and
 //!   [`Walker::parse_inlines`] (block starts are returned *without* moving the
 //!   cursor).
@@ -520,8 +520,8 @@ pub struct Document {
     /// YAML/TOML front-matter properties in source order.
     pub metadata: Vec<(String, String)>,
     /// 1-based source line of each entry in [`Document::blocks`]. Used by the
-    /// editor to jump from a double-clicked preview block to the matching
-    /// source line. The vector is parallel to `blocks` (missing entries → line 1).
+    /// editor to jump from a clicked preview block to the matching source line.
+    /// The vector is parallel to `blocks` (missing entries → line 1).
     pub block_lines: Vec<usize>,
 }
 

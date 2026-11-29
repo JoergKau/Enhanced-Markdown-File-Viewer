@@ -1,9 +1,10 @@
-//! # MD-Viewer — native Markdown editor & viewer for macOS (Apple Silicon)
+//! # MD-Viewer — native Markdown editor & viewer for macOS and Linux
 //!
 //! A lean desktop application written in Rust with a live preview and PDF
 //! export. The binary itself is self-contained, but PDF export depends on
-//! one external tool: the WeasyPrint CLI (`brew install weasyprint`). It is
-//! mandatory, with no fallback writer.
+//! one external tool: the WeasyPrint CLI (`brew install weasyprint` on macOS,
+//! `sudo apt install weasyprint` on Ubuntu). It is mandatory, with no fallback
+//! writer.
 //!
 //! ## Architecture at a glance
 //!
@@ -21,15 +22,19 @@
 //! * [`parser`] translates Markdown (CommonMark + GFM) into a dedicated,
 //!   UI-independent document model ([`parser::Document`]).
 //! * [`ui`] draws the editor, preview, tab strip, toolbar and status bar with
-//!   egui.
+//!   egui. It also owns the per-platform look (SF Pro/SF Mono on macOS,
+//!   Ubuntu Sans/Ubuntu Sans Mono on Linux).
 //! * [`html_export`] renders the raw Markdown source as print-ready HTML
-//!   (print pipeline: preprocessors, sanitizer, print
-//!   template with `.markdown-body` CSS, plus typeset math and Mermaid images).
+//!   (print pipeline: preprocessors, sanitizer, print template with
+//!   `.markdown-body` CSS, plus typeset math and Mermaid images).
 //! * [`export`] invokes the `weasyprint` CLI on that HTML and writes the PDF
 //!   only on success; a missing or failing WeasyPrint is reported as an error.
 //! * [`encoding`] decodes UTF-8/UTF-16/legacy files before parsing.
-//! * [`macos_open`] integrates the Finder "Open With" Apple Events.
-//! * [`macos_about`] adds the project credits to the standard About panel.
+//! * `macos_open` integrates the Finder "Open With" Apple Events (macOS).
+//! * `macos_about` adds the project credits to the standard About panel
+//!   (macOS).
+//! * `macos_print` shows the native print dialog for a generated PDF
+//!   (macOS).
 //!
 //! ## Data flow
 //!
@@ -44,9 +49,9 @@
 //! ## Rendering stack
 //!
 //! `eframe` opens a `winit` window and paints through `egui` using the **wgpu**
-//! backend, which uses Metal on macOS. [`main`] requests the high-performance
-//! GPU preference (the discrete/performance GPU or performance core cluster on
-//! Apple Silicon).
+//! backend, which uses Metal on macOS and Vulkan on Linux. [`main`] requests
+//! the high-performance GPU preference (the discrete/performance GPU or
+//! performance core cluster on Apple Silicon).
 //!
 //! ## Extending
 //!
@@ -58,12 +63,15 @@
 //! * New keyboard shortcut: `App::handle_shortcuts` in `ui.rs`.
 //! * New export format: add another function next to `export_pdf` in
 //!   `export.rs`, based on the raw Markdown source.
+//! * New platform integration: add a module in `macos_*.rs` style, gate it
+//!   with `#[cfg(target_os = ...)]` and keep the UI call sites cfg-gated too.
 
 mod encoding;
 mod export;
 mod html_export;
 #[cfg(target_os = "macos")]
 mod macos_about;
+#[cfg(target_os = "macos")]
 mod macos_open;
 #[cfg(target_os = "macos")]
 mod macos_print;
@@ -79,7 +87,8 @@ use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
 fn main() {
     // Logging only on demand (use RUST_LOG=debug for details).
     // `MD_VIEWER_LOG_FILE=/path/to/log` redirects the log to a file, which is
-    // useful when the app is launched by Finder (stderr is not visible then).
+    // useful when the app is launched by Finder or a desktop file (stderr is
+    // not visible then).
     let mut logger =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"));
     if let Ok(path) = std::env::var("MD_VIEWER_LOG_FILE")
@@ -99,30 +108,38 @@ fn main() {
     #[cfg(target_os = "macos")]
     macos_about::install();
 
-    // On Apple Silicon: HighPerformance selects the more capable GPU.
-    // (On machines with only an integrated GPU this is a no-op.)
+    // Prefer the discrete/high-performance GPU when one is present
+    // (on Apple Silicon: HighPerformance selects the performance cluster).
     let mut wgpu_options = WgpuConfiguration::default();
     if let WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
         setup.power_preference = eframe::egui_wgpu::wgpu::PowerPreference::HighPerformance;
     }
 
-    // eframe installs its own default (the egui logo) as the *runtime* macOS
-    // app icon when none is supplied. Finder, Launchpad and the Apps view use
-    // the bundle's AppIcon.icns instead, so without this the Dock and the
-    // minimized-window tile would show a different icon than the app bundle.
-    // Supplying the same artwork also makes `cargo run` look correct, even
-    // though a bare executable has no bundle resources.
+    // The runtime window icon. On macOS eframe otherwise installs its own
+    // default (the egui logo) in the Dock and the minimized-window tile, while
+    // Finder/Launchpad use the bundle's AppIcon; supplying the same artwork
+    // keeps them identical (and makes `cargo run` look correct). On Linux it
+    // is the taskbar/GNOME icon, with the `.desktop` entry supplying the
+    // launcher icon separately.
     let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/AppIcon-1024.png"))
         .expect("bundled app icon must be a valid PNG");
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("MD-Viewer")
+        .with_icon(app_icon)
+        .with_inner_size([1280.0, 860.0])
+        .with_min_inner_size([680.0, 440.0]);
+    // On Linux the desktop integration id must match `StartupWMClass` in the
+    // .desktop file so GNOME/KDE can associate the running window. It must
+    // also match the installed binary name (X11 derives its WM_CLASS from
+    // argv[0]).
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_app_id("md-viewer");
 
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("MD-Viewer")
-            .with_icon(app_icon)
-            .with_inner_size([1280.0, 860.0])
-            .with_min_inner_size([680.0, 440.0]),
+        viewport,
         ..Default::default()
     };
 

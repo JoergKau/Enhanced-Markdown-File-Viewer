@@ -3,10 +3,13 @@ name = "md_viewer"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/JoergKau/Enhanced-Markdown-File-Viewer-macOS"
-description = "Native Markdown editor and viewer for macOS on Apple Silicon"
+repository = "https://github.com/JoergKau/Enhanced-Markdown-File-Viewer"
+description = "Native Markdown editor and viewer for macOS (Apple Silicon) and Linux"
 
 [dependencies]
+# The windowing backends ("x11", "wayland") are enabled only for Linux in the
+# target-specific block below: winit needs at least one of them there, while
+# macOS uses its native backend.
 eframe = { version = "0.37", features = ["clipboard", "default_fonts", "links", "system_fonts", "wgpu"], default-features = false }
 egui_extras = { version = "0.37", features = ["file", "image", "svg_text"] }
 env_logger = "0.11.11"
@@ -25,10 +28,21 @@ unicode-bidi = "0.3.18"
 toml = "0.8.23"
 serde_json = "1.0.145"
 
-# macOS glue for Finder "Open With" events (see src/macos_open.rs) and the
-# About panel credits (see src/macos_about.rs).
+# Linux: winit requires an explicit windowing backend when eframe is built
+# with `default-features = false`.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37", features = ["x11", "wayland"], default-features = false }
+
+# macOS glue for Finder "Open With" events (see src/macos_open.rs), the native
+# print dialog (src/macos_print.rs) and the About panel (src/macos_about.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSAttributedString", "NSImage", "NSParagraphStyle", "NSText", "NSPrintInfo", "NSPrintOperation", "NSWindow", "objc2-core-foundation"] }
 objc2-pdf-kit = { version = "0.3", default-features = false, features = ["std", "PDFDocument", "objc2-app-kit"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSDictionary", "NSAttributedString", "NSRange", "NSURL", "NSBundle"] }
+
+[profile.release]
+# Desktop GUI app: size over marginal speed.
+lto = "thin"
+strip = true
+codegen-units = 1
