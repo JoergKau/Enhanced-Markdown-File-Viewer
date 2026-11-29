@@ -2575,11 +2575,6 @@ impl App {
         if !self.about_dialog {
             return;
         }
-        let platform = if cfg!(target_os = "macos") {
-            "macOS"
-        } else {
-            "Linux"
-        };
         let dialog_w = 440.0;
         let mut close = false;
         let modal = egui::Modal::new(egui::Id::unique("about_panel"))
@@ -2608,12 +2603,10 @@ impl App {
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!(
-                            "A native Markdown editor and viewer for {platform}."
-                        ))
-                        .size(14.0)
-                        .color(palette().text)
-                        .line_height(Some(20.0)),
+                        RichText::new("A native Markdown editor and viewer in RUST.")
+                            .size(14.0)
+                            .color(palette().text)
+                            .line_height(Some(20.0)),
                     );
                     ui.add_space(4.0);
                     ui.label(
