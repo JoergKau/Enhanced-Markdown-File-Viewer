@@ -29,8 +29,11 @@ with the exact command for the current platform.
   to open its source line; switching views keeps the section you were reading.
   Find & replace and an outline sidebar keep long documents navigable, and
   switching tabs restores the exact reading position.
+- **Your text is safe** — unsaved documents are backed up while you type and
+  offered again after a crash; files changed by another program are reloaded or
+  reported, never silently overwritten.
 - **Print-quality PDF** — A4, running footer, clickable links, images, math and
-  Mermaid via WeasyPrint.
+  Mermaid via WeasyPrint. Preview and PDF share one parser.
 - **Native UI per platform** — dark and Paper themes, SF Pro/SF Mono on macOS,
   Ubuntu Sans/Ubuntu Sans Mono on Linux, Segoe UI/Consolas on Windows, tabs,
   drag & drop and native dialogs.
@@ -392,13 +395,14 @@ cargo test
 cargo clippy --all-targets
 ```
 
-All tests must pass and there should be zero warnings. The test suite (204
-tests on macOS, 201 on Linux and Windows) covers the parser (including HTML
+All tests must pass and there should be zero warnings. The test suite (more
+than 230 tests on every platform) covers the parser (including HTML
 block conversion and the extended compatibility corpus), the print-HTML
-renderer (preprocessors, sanitizer, template, math/Mermaid image embedding,
+renderer (document model, sanitizer, template, math/Mermaid image embedding,
 escape/base64 helpers), the WeasyPrint runner (missing/failing binary handling
 and a real end-to-end export when WeasyPrint is installed), the dark/Paper
-palettes, the tab state machine, encoding detection, bidi reordering, link
+palettes, the tab state machine, undo per document, crash recovery, external file
+changes, settings, atomic saves, encoding detection, bidi reordering, link
 resolution, preview virtualization and per-tab scroll restore,
 Pandoc/MkDocs/Obsidian extension parsing, front matter formats, media/SVG
 handling, texture limits, picture-viewer logic and magnification.
@@ -427,6 +431,20 @@ Two regression guards keep feature coverage complete:
 All fixtures live in `src/test_fixtures.rs`, so the suite needs no external
 Markdown files. For a slower end-to-end pass:
 `cargo test full_documents_render_headlessly -- --ignored`.
+
+### Automated builds and releases
+
+GitHub Actions (`.github/workflows/build.yml`) lints, tests, packages and starts
+the app on macOS, Ubuntu 22.04 and Windows for every push to `main` and every
+pull request. On Windows it also runs the installer and the uninstaller.
+
+To publish a release, set the version in `Cargo.toml`, commit, and push an
+annotated tag with the same version. Its message becomes the release notes:
+
+```bash
+git tag -a v1.0.0
+git push origin main v1.0.0
+```
 
 ---
 
@@ -486,9 +504,13 @@ On macOS use ⌘ where Linux and Windows use Ctrl.
 | Action | How |
 | --- | --- |
 | Open a file | Toolbar **Open**, Cmd/Ctrl+O, drag & drop, Finder **Open With** (macOS), the file manager's *Open with MD-Viewer* (Linux) or Explorer's **Open with** (Windows) — opens in a new tab |
+| Open a recent file | Toolbar **Recent** — the last ten files, with **Clear list** |
 | Switch tabs | Click a tab, or re-open a file to jump to its existing tab (the tab strip appears with 2+ documents) |
 | Close tab | Tab **×** button, middle-click, or Cmd/Ctrl+W (prompts to save when dirty; closing down to one tab hides the strip) |
-| Follow a local link | Click `[text](other.md)` or `[[Note]]` — opens in a tab (fragments are not scrolled to yet) |
+| Follow a local link | Click `[text](other.md)` or `[[Note]]` — opens in a tab. Programs, unknown file types and files on other computers open only after a confirmation |
+| Jump to a heading | Click `[text](#heading)`, `[text](other.md#heading)`, `[[Note#Heading]]` or an entry of `[TOC]`. Anchors work as on GitHub; `{#custom-id}` is supported |
+| Resolve an external change | A file without unsaved changes is reloaded automatically. Otherwise choose **Reload from disk** or **Keep my version** in the bar above the document; saving is blocked until then |
+| Recover after a crash | On the next launch, choose **Restore** or **Discard**. Restored documents stay unsaved until you save them |
 | Save | Toolbar **Save**, Cmd/Ctrl+S |
 | Save as | Cmd/Ctrl+Shift+S |
 | Export PDF | Toolbar **Export PDF**, Cmd/Ctrl+E. Without WeasyPrint the button is greyed out and opens the setup dialog; the rest of the app works normally |
@@ -505,6 +527,16 @@ On macOS use ⌘ where Linux and Windows use Ctrl.
 
 Supported file extensions: `.md`, `.markdown`, `.mdown`, `.txt`.
 
+Theme, zoom, window size and recent files are remembered in `settings.json`.
+Backups of unsaved documents are stored next to it, readable only by you on
+macOS and Linux, and deleted once the document is saved or discarded:
+
+| Platform | Settings | Backups |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/MD-Viewer/` | `recovery/` in the same folder |
+| Linux | `$XDG_CONFIG_HOME/md-viewer/` (default `~/.config`) | `$XDG_STATE_HOME/md-viewer/recovery/` (default `~/.local/state`) |
+| Windows | `%APPDATA%\md-viewer\` | `recovery\` in the same folder |
+
 ---
 
 ## Project Structure
@@ -512,6 +544,8 @@ Supported file extensions: `.md`, `.markdown`, `.mdown`, `.txt`.
 ```text
 MD-Viewer/
 ├── Cargo.toml / Cargo.lock
+├── .github/workflows/build.yml # tests, packages and releases on GitHub
+├── .cargo/config.toml          # static C runtime for Windows
 ├── build.sh                    # platform dispatcher
 ├── build_app.sh                # macOS .app bundle, signing, notarization
 ├── build_linux.sh              # Linux ~/.local install and tar packaging
@@ -532,7 +566,14 @@ MD-Viewer/
     ├── parser.rs               # Markdown → Document model
     ├── encoding.rs             # UTF-8/UTF-16/legacy file decoding
     ├── ui.rs                   # egui app: theme, panels, preview, highlighting
-    ├── html_export.rs          # Markdown → sanitized print HTML
+    ├── diagram.rs              # Mermaid on worker threads with a time limit
+    ├── files.rs                # atomic saves, change detection, app folders
+    ├── links.rs                # URL helpers shared by preview and PDF
+    ├── recovery.rs             # backups of unsaved documents
+    ├── settings.rs             # theme, zoom, window size, recent files
+    ├── svg.rs                  # SVG rasterizing
+    ├── watcher.rs              # notices files changed by other programs
+    ├── html_export.rs          # Document model → sanitized print HTML
     ├── export.rs               # PDF export: mandatory WeasyPrint runner
     ├── system.rs               # open local files / print PDF with the OS handler
     ├── macos_open.rs           # Finder "Open With" Apple Events (macOS)
@@ -561,8 +602,8 @@ part of the published tree (see `.gitignore`).
 
 1. `App::text` is the single source of truth.
 2. On every edit, `parser::parse` rebuilds `App::doc`.
-3. The preview renders `App::doc`; the PDF export renders the raw Markdown
-   through the `html_export.rs` pipeline, so both follow the same source.
+3. The preview renders `App::doc`; the PDF export parses the same source with
+   the same parser and writes the model as HTML (`html_export.rs`).
 
 The document model (`parser::Block` / `parser::Inline`) is deliberately
 UI-independent. To add a new Markdown feature, see the extension guides in the
@@ -571,11 +612,11 @@ module docs of `parser.rs`.
 ### PDF export pipeline
 
 ```text
-raw Markdown ──► html_export.rs ──► print-ready HTML ──► weasyprint CLI ──► PDF
-                  (fence/inline-code protection,       (A4 @page rules,
-                   math/emoji/wiki/callout              running footer,
-                   preprocessors, image data URIs,      .markdown-body CSS)
-                   pulldown-cmark, ammonia sanitize)
+Markdown ──► parser.rs ──► html_export.rs ──► print-ready HTML ──► weasyprint CLI ──► PDF
+             (Document)    (HTML writer, math,    (A4 @page rules,
+                            Mermaid and images     running footer,
+                            as data URIs,          .markdown-body CSS)
+                            ammonia sanitizer)
 ```
 
 WeasyPrint is the only conversion step. The executable is detected at export
@@ -590,6 +631,7 @@ there is no fallback writer.
 | Feature | macOS | Linux | Windows |
 | --- | --- | --- | --- |
 | Open files from the OS | Swizzled `NSApplication` delegate receives Finder open events (cold start and running instance) | Command-line argument from the `.desktop` `Exec=%f` | Command-line argument from the registered `shell\open\command` (`"%1"`) |
+| Quit with unsaved changes | `applicationShouldTerminate:` cancels ⌘Q and the app asks | Window close request | Window close request |
 | About | Native About panel with clickable project link + in-app **ⓘ** panel | In-app **ⓘ** panel | In-app **ⓘ** panel |
 | Print | Native print dialog (PDFKit) | Exports a temporary PDF and opens it with `xdg-open` | Exports a temporary PDF and opens it with `ShellExecuteW` (default viewer) |
 | Local non-Markdown links | `open` | `xdg-open` | `ShellExecuteW` |
@@ -606,15 +648,15 @@ there is no fallback writer.
 | `egui_extras` | 0.37 | Local image loaders (plus in-tree background downloader for remote images) |
 | `image` | 0.25 | PNG/JPEG/GIF/WebP/BMP/TIFF/ICO decoding |
 | `resvg` | 0.45 | SVG rasterizer (images and Mermaid diagrams) |
-| `latex-rust` | 3.0.1 | Pure-Rust LaTeX math typesetting (preview) |
-| `mermaid-svg` | 0.7 | Pure-Rust Mermaid parser/layout (preview) |
+| `latex-rust` | 3.0.1 | Pure-Rust LaTeX math typesetting (preview and PDF) |
+| `mermaid-svg` | 0.7 | Pure-Rust Mermaid parser/layout (preview and PDF) |
 | `pulldown-cmark` | 0.13 | CommonMark + GFM parser (preview and print HTML) |
 | `encoding_rs` | 0.8 | UTF-16/Windows-1252 decoding for opened files |
 | `unicode-bidi` | 0.3 | Bidi levels for mixed LTR/RTL preview text |
-| `toml` / `serde_json` | 0.8 / 1 | TOML and JSON front matter |
+| `toml` / `serde_json` | 0.8 / 1 | TOML and JSON front matter; settings and recovery files |
 | `tl` | 0.7 | Small HTML parser for converting safe raw HTML blocks |
 | `ammonia` | 4 | HTML sanitizer for the print pipeline |
-| `regex` | 1 | Print preprocessors (math, emoji, wiki-links, callouts) |
+| `regex` | 1 | Emoji shortcodes and raw HTML images in the PDF |
 | `rfd` | 0.16 | Native file dialogs (GTK portal on Linux, AppKit on macOS, IFileDialog on Windows) |
 | `winit` | 0.30 | Windowing/event loop |
 | `objc2`, `objc2-app-kit`, `objc2-pdf-kit`, `objc2-foundation` | 0.3–0.6 | macOS Finder open events, About panel and PDFKit printing |

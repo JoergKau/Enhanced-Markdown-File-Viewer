@@ -33,8 +33,8 @@
 //!
 //! For the active tab, `App::text` is the single source of truth. Whenever the
 //! editor reports a change, [`App::reparse`] rebuilds `App::doc`, which the
-//! preview consumes. The PDF export re-renders `App::text` through the ported
-//! `html_export` pipeline. Inactive tabs live in [`TabState`] snapshots and are
+//! preview consumes. The PDF export parses `App::text` again with the same
+//! parser (see `html_export`). Inactive tabs live in [`TabState`] snapshots and are
 //! swapped in by [`App::switch_tab`]. There is no incremental parsing — for
 //! typical Markdown files this is fast enough and keeps the code simple.
 //!
@@ -59,7 +59,13 @@
 //! * Tabs: [`TabState`], `App::tab_bar`, `App::switch_tab` and
 //!   `App::close_tab`.
 
+use crate::diagram;
+use crate::files::DiskStamp;
+use crate::links::{is_network_path, is_remote_url, percent_decode, starts_with_ignore_case};
 use crate::parser::{self, AlertKind, Block, Document, Inline, TableAlign, TableCell};
+use crate::recovery::{DiskState, Draft, Orphan, Recovery};
+use crate::settings::SettingsStore;
+use crate::watcher::Watcher;
 use eframe::egui::emath::GuiRounding as _;
 use eframe::egui::{
     self, Align, Checkbox, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, Modifiers,
@@ -73,7 +79,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -215,7 +222,6 @@ mod theme {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn set_mode(mode: Mode) {
         MODE.store(mode as u8, Ordering::Relaxed);
     }
@@ -278,6 +284,8 @@ const MAX_FONT_SIZE: f32 = 36.0;
 const ZOOM_CONTROL_SIZE: Vec2 = Vec2::new(52.0, 24.0);
 /// How long a status message stays visible in the status bar.
 const STATUS_DURATION: Duration = Duration::from_secs(4);
+/// Quiet time before changed preferences are written to disk.
+const SETTINGS_DELAY: Duration = Duration::from_millis(700);
 /// File extensions treated as Markdown by dialogs, drops and wiki links.
 const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "txt"];
 /// Zoom limits of the picture viewer (the same range as [`egui::Scene`]).
@@ -662,6 +670,12 @@ fn render_math(ui: &mut Ui, tex: &str, size: f32, display: bool, cache: &mut Mat
 /// still supporting multiple documents.
 #[derive(Clone, Default)]
 struct TabState {
+    /// See [`App::doc_id`].
+    doc_id: u64,
+    /// See [`App::disk`].
+    disk: Option<DiskState>,
+    /// See [`App::conflict`].
+    conflict: Option<DiskState>,
     text: String,
     doc: parser::Document,
     path: Option<PathBuf>,
@@ -687,6 +701,9 @@ impl TabState {
     fn from_text(text: String, path: Option<PathBuf>) -> Self {
         let (line_count, word_count) = text_stats(&text);
         Self {
+            doc_id: next_doc_id(),
+            disk: None,
+            conflict: None,
             doc: parser::parse(&text),
             text,
             path,
@@ -706,6 +723,23 @@ impl TabState {
     fn blank() -> Self {
         Self::from_text(String::new(), None)
     }
+}
+
+/// A new id for an opened document.
+fn next_doc_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Reads a document together with the state of its file. The stamp is taken
+/// first: a write in between then counts as a later change.
+fn read_document(
+    path: &Path,
+) -> std::io::Result<(String, crate::encoding::TextEncoding, Option<DiskState>)> {
+    let stamp = DiskStamp::of(path);
+    let (text, encoding) = crate::encoding::read_text(path)?;
+    let hash = hash_key(&text);
+    Ok((text, encoding, stamp.map(|stamp| DiskState { stamp, hash })))
 }
 
 /// Line and word counts shown in the status bar.
@@ -912,6 +946,19 @@ pub struct App {
     doc: parser::Document,
     /// Currently open file.
     path: Option<PathBuf>,
+    /// Identifies the open document for as long as its tab exists. Keys the
+    /// editor state (caret, undo history, scroll position) and the recovery
+    /// copy, so nothing leaks from one document into another.
+    doc_id: u64,
+    /// Version of the file that `text` is based on.
+    disk: Option<DiskState>,
+    /// Version another program wrote while there are unsaved changes. The user
+    /// decides in [`App::conflict_bar`]; until then nothing is overwritten.
+    conflict: Option<DiskState>,
+    /// Documents whose editor state can be dropped.
+    closed_docs: Vec<u64>,
+    /// Document the editor showed last.
+    edited_doc: u64,
     /// Encoding the open file was read with; saves write it back.
     encoding: crate::encoding::TextEncoding,
     /// Folder of the startup document, used to resolve its relative images
@@ -998,14 +1045,36 @@ pub struct App {
     open_glue_installed: bool,
     /// Open "About MD-Viewer" panel (user-invoked from the toolbar).
     about_dialog: bool,
+    /// Preferences and recent files.
+    settings: SettingsStore,
+    /// Time of the last preference change that is not saved yet.
+    settings_changed: Option<Instant>,
+    /// Copies of unsaved documents; `None` if the folder is not writable.
+    recovery: Option<Recovery>,
+    /// Documents of a crashed session, until the user restores or discards them.
+    orphans: Vec<Orphan>,
+    /// Reports files changed by other programs. `None` in tests.
+    watcher: Option<Watcher>,
+    /// Clicked link to a program or network path, waiting for confirmation.
+    confirm_open: Option<PathBuf>,
 }
 
 impl App {
     /// Creates the app, applies the theme and installs image loaders.
     ///
     /// `initial` optionally opens a file passed on the command line.
-    pub fn new(cc: &eframe::CreationContext, initial: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext,
+        initial: Option<PathBuf>,
+        settings: SettingsStore,
+    ) -> Self {
+        theme::set_mode(if settings.current.paper {
+            theme::Mode::Paper
+        } else {
+            theme::Mode::Dark
+        });
         apply_theme(&cc.egui_ctx);
+        disable_window_zoom(&cc.egui_ctx);
         // Install the capping loader first: egui tries image loaders in order,
         // and the stock loaders would hand oversized textures straight to the
         // GPU (fatal wgpu validation error).
@@ -1033,9 +1102,21 @@ impl App {
         let doc = parser::parse(&text);
         let (line_count, word_count) = text_stats(&text);
         let weasyprint_ready = crate::export::weasyprint_path().is_some();
+        let font_size = settings
+            .current
+            .font_size
+            .unwrap_or(DEFAULT_FONT_SIZE)
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        let (recovery, orphans) = start_recovery();
+        let wake = cc.egui_ctx.clone();
         let mut app = Self {
             text,
             doc,
+            doc_id: next_doc_id(),
+            disk: None,
+            conflict: None,
+            closed_docs: Vec::new(),
+            edited_doc: 0,
             path: None,
             encoding: crate::encoding::TextEncoding::Utf8,
             startup_base,
@@ -1054,7 +1135,7 @@ impl App {
             find_index: 0,
             find_cache: (String::new(), 0),
             find_focus: false,
-            font_size: DEFAULT_FONT_SIZE,
+            font_size,
             status: None,
             export_job: None,
             line_count,
@@ -1077,6 +1158,12 @@ impl App {
             weasyprint_ready,
             open_glue_installed: false,
             about_dialog: false,
+            settings,
+            settings_changed: None,
+            recovery,
+            orphans,
+            watcher: Some(Watcher::start(move || wake.request_repaint())),
+            confirm_open: None,
         };
         app.store_active();
         if let Some(path) = initial {
@@ -1100,6 +1187,9 @@ impl App {
     /// Captures the active document into a [`TabState`].
     fn snapshot(&self) -> TabState {
         TabState {
+            doc_id: self.doc_id,
+            disk: self.disk,
+            conflict: self.conflict,
             text: self.text.clone(),
             doc: self.doc.clone(),
             path: self.path.clone(),
@@ -1129,6 +1219,9 @@ impl App {
 
     /// Replaces the live fields with `tab` (no snapshot of the old state).
     fn load_tab(&mut self, tab: TabState) {
+        self.doc_id = tab.doc_id;
+        self.disk = tab.disk;
+        self.conflict = tab.conflict;
         self.text = tab.text;
         self.doc = tab.doc;
         self.path = tab.path;
@@ -1213,6 +1306,11 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        self.closed_docs.push(if index == self.active_tab {
+            self.doc_id
+        } else {
+            self.tabs[index].doc_id
+        });
         if index == self.active_tab {
             self.tabs.remove(index);
             // The active slot is overwritten by the next `store_active`.
@@ -1262,8 +1360,12 @@ impl App {
     /// Loads `path` into the current (single, usually pristine) tab.
     fn open_path_in_current_tab(&mut self, path: PathBuf) {
         log::info!("opening {}", path.display());
-        match crate::encoding::read_text(&path) {
-            Ok((text, encoding)) => {
+        match read_document(&path) {
+            Ok((text, encoding, disk)) => {
+                self.closed_docs.push(self.doc_id);
+                self.doc_id = next_doc_id();
+                self.disk = disk;
+                self.conflict = None;
                 self.text = text;
                 self.path = Some(path.clone());
                 self.encoding = encoding;
@@ -1278,6 +1380,7 @@ impl App {
                 self.last_cursor = (1, 1);
                 self.reparse();
                 self.store_active();
+                self.settings.add_recent(&path);
                 self.set_status(format!("Opened: {}", path.display()), false);
             }
             Err(e) => self.set_status(format!("Could not open {}: {e}", path.display()), true),
@@ -1295,10 +1398,48 @@ impl App {
                 self.close_dialog = true;
             }
         }
+        // Cmd+Q, the Dock menu and logging out end the app without closing the
+        // window first. `macos_open` cancels that while there is unsaved text.
+        #[cfg(target_os = "macos")]
+        {
+            let unsaved = self.dirty_count() > 0;
+            crate::macos_open::set_unsaved(unsaved);
+            if crate::macos_open::take_quit_request() {
+                if !unsaved {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if self.pending_tab_close.is_none() {
+                    self.close_dialog = true;
+                }
+            }
+        }
     }
 
-    /// Opens a local file that was clicked in a document. Markdown opens in a
-    /// tab; other files go to the system's default application.
+    /// Follows a link that was clicked in a document.
+    fn follow_link(&mut self, link: LinkRequest) {
+        if let Some(path) = link.path {
+            // Neither touch a server nor start a program without asking.
+            if link.network || (path.is_file() && !is_harmless(&path)) {
+                self.confirm_open = Some(path);
+                return;
+            }
+            self.open_linked_path(path.clone());
+            if link.anchor.is_none() || self.find_tab(&path) != Some(self.active_tab) {
+                return;
+            }
+        }
+        if let Some(anchor) = link.anchor {
+            match self.doc.anchor_line(&anchor) {
+                Some(line) => self.jump_to_line(line),
+                None => self.set_status(
+                    format!("Heading not found: {}", percent_decode(&anchor)),
+                    true,
+                ),
+            }
+        }
+    }
+
+    /// Opens a local file: Markdown in a tab, other files in the system's
+    /// default application.
     fn open_linked_path(&mut self, path: PathBuf) {
         if !path.is_file() {
             self.set_status(format!("File not found: {}", path.display()), true);
@@ -1307,6 +1448,304 @@ impl App {
         } else if let Err(e) = crate::system::open_path(&path) {
             self.set_status(format!("Could not open {}: {e}", path.display()), true);
         }
+    }
+
+    // ---------------- Changes on disk ----------------
+
+    /// Tells the watcher which files are open and handles a change of the
+    /// active one. Other tabs are checked when they become active.
+    fn sync_disk(&mut self, ctx: &egui::Context) {
+        let Some(watcher) = &self.watcher else {
+            return;
+        };
+        watcher.watch((0..self.tabs.len()).filter_map(|index| self.tab_path(index)));
+        let seen = self
+            .path
+            .as_deref()
+            .and_then(|path| watcher.last_seen(path));
+        let known = self.conflict.or(self.disk).map(|disk| disk.stamp);
+        if seen.is_some() && seen != known && self.check_disk() {
+            clear_selection_cache(ctx);
+        }
+    }
+
+    /// Compares the active document with its file. Without unsaved changes a
+    /// newer file is loaded; otherwise [`App::conflict`] is set. Returns
+    /// whether the text was replaced.
+    fn check_disk(&mut self) -> bool {
+        let (Some(path), Some(known)) = (self.path.clone(), self.conflict.or(self.disk)) else {
+            return false;
+        };
+        // The watcher may lag behind our own save.
+        if DiskStamp::of(&path).is_none_or(|stamp| stamp == known.stamp) {
+            return false;
+        }
+        let Ok((text, encoding, Some(disk))) = read_document(&path) else {
+            return false;
+        };
+        if text == self.text {
+            self.disk = Some(disk);
+            self.conflict = None;
+            self.dirty = false;
+            return false;
+        }
+        if self.disk.is_some_and(|known| known.hash == disk.hash) {
+            // Only touched, or changed back.
+            self.disk = Some(disk);
+            self.conflict = None;
+            return false;
+        }
+        if self.dirty {
+            self.conflict = Some(disk);
+            return false;
+        }
+        self.replace_with_disk(text, encoding, disk);
+        self.set_status(format!("Reloaded: {} was changed", path.display()), false);
+        true
+    }
+
+    /// Shows the version on disk. The reading position is kept.
+    fn replace_with_disk(
+        &mut self,
+        text: String,
+        encoding: crate::encoding::TextEncoding,
+        disk: DiskState,
+    ) {
+        self.text = text;
+        self.encoding = encoding;
+        self.disk = Some(disk);
+        self.conflict = None;
+        self.dirty = false;
+        self.reparse();
+    }
+
+    /// Bar shown while the file and the unsaved text differ.
+    fn conflict_bar(&mut self, ui: &mut Ui) {
+        let Some(conflict) = self.conflict else {
+            return;
+        };
+        egui::Panel::top("conflict")
+            .frame(
+                Frame::new()
+                    .fill(palette().bg2)
+                    .inner_margin(Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "\u{26A0} {} was changed by another program, and you have unsaved changes.",
+                            tab_label(self.path.as_deref())
+                        ))
+                        .color(palette().orange),
+                    );
+                    if ui
+                        .button("Reload from disk")
+                        .on_hover_text("Discards your unsaved changes")
+                        .clicked()
+                        && let Some(path) = self.path.clone()
+                    {
+                        match read_document(&path) {
+                            Ok((text, encoding, Some(disk))) => {
+                                self.replace_with_disk(text, encoding, disk);
+                                clear_selection_cache(ui.ctx());
+                            }
+                            Ok(_) => {}
+                            Err(e) => self.set_status(
+                                format!("Could not open {}: {e}", path.display()),
+                                true,
+                            ),
+                        }
+                    }
+                    if ui
+                        .button("Keep my version")
+                        .on_hover_text("The next save replaces the file")
+                        .clicked()
+                    {
+                        self.disk = Some(conflict);
+                        self.conflict = None;
+                    }
+                });
+            });
+    }
+
+    // ---------------- Crash recovery ----------------
+
+    /// Copies unsaved documents to the recovery folder and removes the copies
+    /// of all others.
+    fn sync_recovery(&mut self) -> Option<Duration> {
+        let mut recovery = self.recovery.take()?;
+        let mut unsaved = Vec::new();
+        let mut next: Option<Duration> = None;
+        for index in 0..self.tabs.len() {
+            if !self.tab_dirty(index) {
+                continue;
+            }
+            let wait = if index == self.active_tab {
+                unsaved.push(self.doc_id);
+                recovery.keep(self.doc_id, self.doc_revision, || Draft {
+                    path: self.path.clone(),
+                    text: self.text.clone(),
+                    encoding: self.encoding,
+                    disk: self.disk,
+                })
+            } else {
+                let tab = &self.tabs[index];
+                unsaved.push(tab.doc_id);
+                recovery.keep(tab.doc_id, tab.doc_revision, || Draft {
+                    path: tab.path.clone(),
+                    text: tab.text.clone(),
+                    encoding: tab.encoding,
+                    disk: tab.disk,
+                })
+            };
+            next = next.into_iter().chain(wait).min();
+        }
+        recovery.retain(&unsaved);
+        self.recovery = Some(recovery);
+        next
+    }
+
+    /// Opens a recovered document as an unsaved one.
+    fn restore_draft(&mut self, draft: Draft) {
+        let mut tab = TabState {
+            encoding: draft.encoding,
+            disk: draft.disk,
+            dirty: true,
+            ..TabState::from_text(draft.text, draft.path)
+        };
+        match tab.path.as_deref().and_then(|path| self.find_tab(path)) {
+            // Two crashed windows had the same file open: keep both texts.
+            Some(index) if self.tab_dirty(index) => {
+                tab.path = None;
+                tab.disk = None;
+                self.add_tab(tab);
+            }
+            Some(index) => {
+                self.switch_tab(index);
+                self.closed_docs.push(self.doc_id);
+                self.load_tab(tab);
+            }
+            None if self.is_blank_untitled() => {
+                self.closed_docs.push(self.doc_id);
+                self.load_tab(tab);
+            }
+            None => self.add_tab(tab),
+        }
+    }
+
+    /// Restores or deletes the documents of crashed sessions.
+    fn finish_recovery(&mut self, restore: bool) {
+        let mut orphans = std::mem::take(&mut self.orphans);
+        if restore {
+            let drafts = orphans
+                .iter_mut()
+                .flat_map(|orphan| std::mem::take(&mut orphan.drafts));
+            for draft in drafts {
+                self.restore_draft(draft);
+            }
+            // Copy them again before the old copies are deleted.
+            self.sync_recovery();
+        }
+        if let Some(recovery) = &self.recovery {
+            for orphan in orphans {
+                recovery.remove_orphan(orphan);
+            }
+        }
+    }
+
+    /// Offers the documents of a crashed session.
+    fn show_recovery_dialog(&mut self, ctx: &egui::Context) {
+        let names: Vec<String> = self
+            .orphans
+            .iter()
+            .flat_map(|orphan| &orphan.drafts)
+            .map(|draft| format!("\u{2022} {}", tab_label(draft.path.as_deref())))
+            .collect();
+        let message = format!(
+            "MD-Viewer was not closed properly. These documents had unsaved changes:\n\n{}\n\n\
+             Restored documents stay unsaved until you save them.",
+            names.join("\n")
+        );
+        let buttons = [("Restore", true), ("Discard", false)];
+        // Esc does nothing: it must not decide about unsaved text.
+        match choice_modal(
+            ctx,
+            "recovery",
+            "Restore unsaved documents?",
+            &message,
+            &buttons,
+        ) {
+            Some(Some(0)) => self.finish_recovery(true),
+            Some(Some(_)) => self.finish_recovery(false),
+            _ => {}
+        }
+    }
+
+    /// Asks before a link starts a program or contacts another computer.
+    fn show_open_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.confirm_open.clone() else {
+            return;
+        };
+        let message = format!(
+            "This link opens a file that can run a program or is on another computer:\n\n{}\n\n\
+             Only open it if you trust this document.",
+            path.display()
+        );
+        let buttons = [("Cancel", true), ("Open", false)];
+        match choice_modal(ctx, "open_link", "Open this file?", &message, &buttons) {
+            Some(Some(1)) => {
+                self.confirm_open = None;
+                self.open_linked_path(path);
+            }
+            Some(_) => self.confirm_open = None,
+            None => {}
+        }
+    }
+
+    // ---------------- Preferences ----------------
+
+    /// Notes changed preferences and saves them once they stop changing.
+    fn sync_settings(&mut self, ctx: &egui::Context) {
+        let (size, maximized) = ctx.input(|i| {
+            let viewport = i.viewport();
+            let maximized = viewport.maximized == Some(true);
+            let normal =
+                !maximized && viewport.fullscreen != Some(true) && viewport.minimized != Some(true);
+            let size = viewport.inner_rect.map(|rect| rect.size());
+            (size.filter(|_| normal), maximized)
+        });
+        let mut wanted = self.settings.current.clone();
+        wanted.paper = theme::mode() == theme::Mode::Paper;
+        wanted.font_size = Some(self.font_size);
+        wanted.maximized = maximized;
+        if let Some(size) = size {
+            wanted.window = Some([size.x.round(), size.y.round()]);
+        }
+        if wanted != self.settings.current {
+            self.settings.current = wanted;
+            self.settings_changed = Some(Instant::now());
+        }
+        if let Some(changed) = self.settings_changed {
+            let wait = SETTINGS_DELAY.saturating_sub(changed.elapsed());
+            if wait.is_zero() {
+                self.settings_changed = None;
+                self.settings.save_preferences();
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    /// True while a dialog owns the input.
+    fn modal_open(&self) -> bool {
+        self.image_viewer.is_some()
+            || self.close_dialog
+            || self.weasyprint_dialog
+            || self.about_dialog
+            || self.pending_tab_close.is_some()
+            || self.confirm_open.is_some()
+            || !self.orphans.is_empty()
     }
 
     /// Switches the view mode.
@@ -1407,20 +1846,37 @@ impl App {
             return;
         }
         log::info!("opening {} in a new tab", path.display());
-        match crate::encoding::read_text(&path) {
-            Ok((text, encoding)) => {
-                self.store_active();
-                let tab = TabState {
+        match read_document(&path) {
+            Ok((text, encoding, disk)) => {
+                self.add_tab(TabState {
                     encoding,
+                    disk,
                     ..TabState::from_text(text, Some(path.clone()))
-                };
-                // The placeholder is overwritten when the tab is stored again.
-                self.tabs.push(TabState::default());
-                self.active_tab = self.tabs.len() - 1;
-                self.load_tab(tab);
+                });
+                self.settings.add_recent(&path);
                 self.set_status(format!("Opened: {}", path.display()), false);
             }
             Err(e) => self.set_status(format!("Could not open {}: {e}", path.display()), true),
+        }
+    }
+
+    /// Appends `tab` and activates it.
+    fn add_tab(&mut self, tab: TabState) {
+        self.store_active();
+        // The placeholder is overwritten when the tab is stored again.
+        self.tabs.push(TabState::default());
+        self.active_tab = self.tabs.len() - 1;
+        self.load_tab(tab);
+    }
+
+    /// Opens an entry of the recent files. One that no longer exists is
+    /// removed from the list.
+    fn open_recent(&mut self, path: PathBuf) {
+        if path.is_file() {
+            self.open_path(path);
+        } else {
+            self.settings.remove_recent(&path);
+            self.set_status(format!("File not found: {}", path.display()), true);
         }
     }
 
@@ -1433,7 +1889,14 @@ impl App {
     /// Returns `false` if nothing was written; errors go to the status bar.
     fn do_save(&mut self) -> bool {
         match self.path.clone() {
-            Some(path) => self.write_document(&path),
+            Some(path) => {
+                self.check_disk();
+                if self.conflict.is_some() {
+                    self.set_status("Not saved: choose which version to keep.", true);
+                    return false;
+                }
+                self.write_document(&path)
+            }
             None => self.save_as_dialog(),
         }
     }
@@ -1450,7 +1913,7 @@ impl App {
                 (self.text.as_bytes().to_vec(), Some(original))
             }
         };
-        match std::fs::write(path, bytes) {
+        match crate::files::save_document(path, &bytes) {
             Ok(()) => {
                 if let Some(original) = fallback_from {
                     self.set_status(
@@ -1462,6 +1925,12 @@ impl App {
                 }
                 self.path = Some(path.to_path_buf());
                 self.dirty = false;
+                self.conflict = None;
+                self.disk = DiskStamp::of(path).map(|stamp| DiskState {
+                    stamp,
+                    hash: hash_key(&self.text),
+                });
+                self.settings.add_recent(path);
                 true
             }
             Err(e) => {
@@ -1757,6 +2226,7 @@ impl App {
                     if ui.button("Open").clicked() {
                         self.open_dialog();
                     }
+                    self.recent_menu(ui);
                     let save_label = if self.dirty { "Save ●" } else { "Save" };
                     if ui.button(save_label).clicked() {
                         self.save();
@@ -1896,6 +2366,36 @@ impl App {
                     });
                 });
             });
+    }
+
+    /// "Recent" menu with the files opened last.
+    fn recent_menu(&mut self, ui: &mut Ui) {
+        let recent = &self.settings.current.recent;
+        let mut open = None;
+        let mut clear = false;
+        ui.add_enabled_ui(!recent.is_empty(), |ui| {
+            ui.menu_button("Recent", |ui| {
+                ui.set_min_width(220.0);
+                for path in recent {
+                    let folder = path.parent().map(ellipsize_path).unwrap_or_default();
+                    if ui
+                        .button(truncate_label(&tab_label(Some(path)), 48))
+                        .on_hover_text(folder)
+                        .clicked()
+                    {
+                        open = Some(path.clone());
+                    }
+                }
+                ui.separator();
+                clear = ui.button("Clear list").clicked();
+            });
+        });
+        if let Some(path) = open {
+            self.open_recent(path);
+        }
+        if clear {
+            self.settings.clear_recent();
+        }
     }
 
     /// Recomputes the find matches when the query or the document changed.
@@ -2105,7 +2605,7 @@ impl App {
                 .iter()
                 .zip(self.doc.block_lines.iter())
                 .filter_map(|(block, line)| {
-                    if let Block::Heading { level, inlines } = block {
+                    if let Block::Heading { level, inlines, .. } = block {
                         let text: String = inlines.iter().map(|i| i.plain_text()).collect();
                         Some((*level, *line, text))
                     } else {
@@ -2336,6 +2836,19 @@ impl App {
     /// The layout mirrors the preview's reading column, so switching modes does
     /// not change the measure. See [`editor_ui`] for the source styling.
     fn editor_central(&mut self, ui: &mut Ui) {
+        if self.edited_doc != self.doc_id {
+            // Another document: hand over the keyboard, and forget the
+            // selection of the old one.
+            let ctx = ui.ctx();
+            clear_selection_cache(ctx);
+            let (old, new) = (editor_id(self.edited_doc), editor_id(self.doc_id));
+            ctx.memory_mut(|memory| {
+                if memory.has_focus(old) {
+                    memory.request_focus(new);
+                }
+            });
+            self.edited_doc = self.doc_id;
+        }
         egui::CentralPanel::default_margins()
             .frame(Frame::new().fill(palette().bg0))
             .show(ui, |ui| {
@@ -2358,6 +2871,7 @@ impl App {
                         ui.add_space(24.0);
                         changed = editor_ui(
                             ui,
+                            self.doc_id,
                             &mut self.text,
                             width,
                             f,
@@ -2406,7 +2920,7 @@ impl App {
                 // actions.
                 let follow_link = ui
                     .ctx()
-                    .data(|data| data.get_temp::<PathBuf>(pending_open_id()).is_some());
+                    .data(|data| data.get_temp::<LinkRequest>(pending_open_id()).is_some());
                 if let Some(line) = source_line
                     && !follow_link
                 {
@@ -2451,6 +2965,9 @@ impl App {
                 if self.save_all_tabs() {
                     self.close_dialog = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if self.conflict.is_some() {
+                    // Show the conflict bar behind the dialog.
+                    self.close_dialog = false;
                 }
             }
             Some(UnsavedChoice::Discard) => {
@@ -2708,6 +3225,8 @@ impl App {
                 if self.do_save() {
                     self.pending_tab_close = None;
                     self.close_tab(index);
+                } else if self.conflict.is_some() {
+                    self.pending_tab_close = None;
                 }
             }
             Some(UnsavedChoice::Discard) => {
@@ -4739,6 +5258,13 @@ fn editor_active_lines(
     let b = line_of(range.secondary);
     Some((a.min(b), a.max(b)))
 }
+
+/// Id of the text field for document `doc_id`. egui stores the caret and the
+/// undo history under it, so two documents must never share one.
+fn editor_id(doc_id: u64) -> egui::Id {
+    egui::Id::unique(("md_editor", doc_id))
+}
+
 /// Raw Markdown editor body. Returns `true` if the text changed.
 ///
 /// The editor is the whole window's content in Edit mode. The custom layouter
@@ -4756,6 +5282,7 @@ fn editor_active_lines(
 )]
 fn editor_ui(
     ui: &mut Ui,
+    doc_id: u64,
     text: &mut String,
     column_width: f32,
     font_size: f32,
@@ -4768,14 +5295,14 @@ fn editor_ui(
     let mut changed = false;
     let jump = jump_line.take();
     ScrollArea::vertical()
-        .id_salt("editor_scroll")
+        .id_salt(("editor_scroll", doc_id))
         .auto_shrink([false; 2])
         .show(ui, |ui| {
             // Capture the selection *before* the TextEdit processes input for
             // this frame. A secondary (right) click collapses the selection;
             // restoring it keeps the selection visibly highlighted while the
             // context menu is open.
-            let editor_id = ui.make_persistent_id(egui::IdSalt::new("md_editor"));
+            let editor_id = editor_id(doc_id);
             let menu_pos_id = egui::Id::unique("md_editor_context_menu_pos");
             let menu_open = ctx
                 .data(|d| d.get_temp::<egui::Pos2>(menu_pos_id))
@@ -4833,7 +5360,7 @@ fn editor_ui(
                 paint_editor_code_cards(ui, editor_origin, editor_width, &cards.bands);
             }
             let out = egui::TextEdit::multiline(text)
-                .id_salt("md_editor")
+                .id(editor_id)
                 .font(FontId::proportional(font_size))
                 .lock_focus(true)
                 .frame(Frame::NONE)
@@ -5451,7 +5978,7 @@ fn render_block(
     math_cache: &mut MathCache,
 ) {
     match block {
-        Block::Heading { level, inlines } => {
+        Block::Heading { level, inlines, .. } => {
             let (size, top, bottom) = match level {
                 1 => (f * 2.0, 30.0, 12.0),
                 2 => (f * 1.55, 24.0, 9.0),
@@ -5601,14 +6128,15 @@ fn render_block(
             if entries.is_empty() {
                 ui.label(RichText::new("No headings found.").color(palette().muted));
             }
-            for (level, title) in entries {
+            for (level, title, id) in entries {
                 ui.horizontal(|ui| {
                     ui.add_space((*level as f32 - 1.0).max(0.0) * 16.0);
-                    ui.label(
-                        RichText::new(format!("• {title}"))
-                            .size(f * 0.95)
-                            .color(palette().accent),
-                    );
+                    let text = RichText::new(format!("• {title}"))
+                        .size(f * 0.95)
+                        .color(palette().accent);
+                    if ui.add(egui::Link::new(text)).clicked() {
+                        queue_link(ui, LinkRequest::anchor(id));
+                    }
                 });
             }
             ui.add_space(f * 0.6);
@@ -6420,43 +6948,12 @@ fn render_footnotes(
 // Inline renderer
 // ---------------------------------------------------------------------------
 
-/// Case-insensitive prefix test that never splits a UTF-8 character.
-fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
-    text.get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-/// True for `http://` and `https://` URLs.
-fn is_remote_url(url: &str) -> bool {
-    starts_with_ignore_case(url, "http://") || starts_with_ignore_case(url, "https://")
-}
-
 /// True for links that should be handed to the system browser.
 fn is_external_url(url: &str) -> bool {
     is_remote_url(url)
         || ["mailto:", "tel:", "data:"]
             .iter()
             .any(|scheme| starts_with_ignore_case(url, scheme))
-}
-
-/// Decodes `%20`-style escapes in local link paths.
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| (b as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The file a local link points to, resolved against the document folder.
@@ -6467,6 +6964,11 @@ fn local_link_path(url: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     }
     let path = url.split('#').next().unwrap_or("");
     let path = path.strip_prefix("file://").unwrap_or(path);
+    // `file:///C:/a.md` names `C:/a.md`.
+    let path = match path.strip_prefix('/') {
+        Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    };
     if path.is_empty() {
         return None;
     }
@@ -6476,8 +6978,11 @@ fn local_link_path(url: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
 
 /// Resolves a local Markdown link (`[x](note.md)`, `[[Note]]`) against the
 /// document folder. Returns `None` for external URLs, anchors and files that
-/// do not exist.
+/// do not exist, and for network paths, which are not even looked up.
 fn resolve_link_target(url: &str, base_dir: Option<&Path>, wiki: bool) -> Option<PathBuf> {
+    if is_network_path(url) {
+        return None;
+    }
     let candidate = local_link_path(url, base_dir)?;
     if is_markdown(&candidate) && candidate.is_file() {
         return Some(candidate);
@@ -6503,11 +7008,47 @@ fn pending_open_id() -> egui::Id {
     egui::Id::unique("mdviewer_open_document")
 }
 
-/// Queues a local file to be opened after this frame: Markdown in a tab,
-/// anything else in the system's default application.
-fn queue_open_document(ui: &Ui, path: PathBuf) {
+/// A clicked link that [`App::follow_link`] handles after the frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct LinkRequest {
+    /// `None` for a link into the same document.
+    path: Option<PathBuf>,
+    /// Heading to scroll to.
+    anchor: Option<String>,
+    /// The path is on another computer.
+    network: bool,
+}
+
+impl LinkRequest {
+    fn anchor(id: &str) -> Self {
+        Self {
+            anchor: Some(id.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// The request for a clicked `url`, or `None` if it leads nowhere. Links
+    /// to missing files are kept, so the user gets an error message.
+    fn from_url(url: &str, base_dir: Option<&Path>, wiki: bool) -> Option<Self> {
+        if is_external_url(url) {
+            return None;
+        }
+        let anchor = url.split_once('#').map(|(_, anchor)| anchor.to_owned());
+        let network = is_network_path(url);
+        let path = resolve_link_target(url, base_dir, wiki)
+            .or_else(|| local_link_path(url, base_dir).filter(|_| !wiki));
+        (path.is_some() || url.starts_with('#')).then_some(Self {
+            path,
+            anchor,
+            network,
+        })
+    }
+}
+
+/// Queues a clicked link for [`App::follow_link`].
+fn queue_link(ui: &Ui, link: LinkRequest) {
     ui.ctx()
-        .data_mut(|data| data.insert_temp(pending_open_id(), path));
+        .data_mut(|data| data.insert_temp(pending_open_id(), link));
 }
 
 /// Renders one inline link, opening local files and sending everything else
@@ -6525,12 +7066,10 @@ fn render_link(
     style.underline = true;
     let response = ui.add(egui::Link::new(styled_inline_text(label, f, style, line_h)));
     if response.clicked() {
-        if let Some(path) = resolve_link_target(url, base_dir, false) {
-            queue_open_document(ui, path);
-        } else if is_external_url(url) {
+        if is_external_url(url) {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-        } else if let Some(path) = local_link_path(url, base_dir) {
-            queue_open_document(ui, path);
+        } else if let Some(link) = LinkRequest::from_url(url, base_dir, false) {
+            queue_link(ui, link);
         }
     }
     response.on_hover_text(url);
@@ -7763,7 +8302,7 @@ fn fetch_with_curl(url: &str) -> Result<CachedBytes, String> {
         });
     };
     let max_bytes = MAX_REMOTE_BYTES.to_string();
-    let output = std::process::Command::new(&curl)
+    let output = crate::system::console_command(&curl)
         .args([
             "--fail",
             "--silent",
@@ -8162,6 +8701,16 @@ fn render_image(
     base_dir: Option<&Path>,
     image_click: &mut Option<ImageRequest>,
 ) {
+    if is_network_path(url) {
+        image_placeholder(
+            ui,
+            alt,
+            url,
+            "Images on other computers are not loaded automatically.",
+            f,
+        );
+        return;
+    }
     let uri = if url.starts_with("data:") {
         data_uri_to_temp_file(url).unwrap_or_else(|| resolve_uri(url, base_dir))
     } else {
@@ -8397,8 +8946,33 @@ struct MermaidTexture {
 /// parameter has to be threaded through the whole renderer.
 #[derive(Default, Clone)]
 struct MermaidCache {
-    entries: HashMap<u64, Option<MermaidTexture>>,
+    entries: HashMap<u64, MermaidEntry>,
+    /// Frame and time already spent in it waiting for diagrams.
+    waited: (u64, Duration),
 }
+
+#[derive(Clone)]
+struct MermaidEntry {
+    state: MermaidState,
+    /// Frame in which the diagram was last shown.
+    used: u64,
+}
+
+#[derive(Clone)]
+enum MermaidState {
+    /// A worker is drawing the diagram since the given time.
+    Pending(Arc<Mutex<Receiver<MermaidImage>>>, Instant),
+    Ready(MermaidTexture),
+    /// Not a valid diagram, or it took too long.
+    Failed,
+}
+
+/// Pixels and logical size of a diagram, produced on a worker thread.
+type MermaidImage = (egui::ColorImage, Vec2);
+
+/// Time per frame the window waits for diagrams. Ordinary ones are finished by
+/// then and appear without flickering.
+const MERMAID_WAIT: Duration = Duration::from_millis(80);
 
 /// Mermaid theme tuned to the current app palette.
 ///
@@ -8480,9 +9054,19 @@ fn mermaid_theme() -> mermaid_svg::Theme {
 /// Renders a ```mermaid block as a diagram, falling back to a code block if
 /// the Mermaid source cannot be parsed.
 fn render_mermaid(ui: &mut Ui, src: &str, f: f32) {
-    let Some(tex) = mermaid_texture(ui.ctx(), src) else {
-        render_code(ui, Some("mermaid"), src, f);
-        return;
+    let tex = match mermaid_texture(ui.ctx(), src) {
+        MermaidState::Ready(tex) => tex,
+        MermaidState::Failed => {
+            render_code(ui, Some("mermaid"), src, f);
+            return;
+        }
+        MermaidState::Pending(..) => {
+            card_frame(Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(RichText::new("Drawing diagram …").color(palette().muted));
+            });
+            return;
+        }
     };
     ui.add_space(f * 0.35);
     card_frame(Margin {
@@ -8509,55 +9093,94 @@ fn render_mermaid(ui: &mut Ui, src: &str, f: f32) {
 }
 
 /// Mermaid textures kept in egui memory. Edits in the live editor add a
-/// texture per changed diagram, so the cache is cleared once it reaches this
-/// size.
+/// texture per changed diagram; above this number the ones that are no longer
+/// shown are dropped.
 const MERMAID_CACHE_LIMIT: usize = 32;
 
-/// Returns (and caches) the rasterized texture for a Mermaid source.
-fn mermaid_texture(ctx: &egui::Context, src: &str) -> Option<MermaidTexture> {
+/// Returns the state of a diagram and starts drawing it if it is new.
+fn mermaid_texture(ctx: &egui::Context, src: &str) -> MermaidState {
     // Theme is part of the key: Paper diagrams use a light palette.
     let key = hash_key((theme::mode() as u8, src));
     let cache_id = egui::Id::unique("mdviewer_mermaid_cache");
+    let frame = ctx.cumulative_frame_nr();
 
-    if let Some(hit) = ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<MermaidCache>(cache_id)
-            .entries
-            .get(&key)
-            .cloned()
-    }) {
-        return hit;
-    }
+    let (cached, waited) = ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<MermaidCache>(cache_id);
+        if cache.waited.0 != frame {
+            cache.waited = (frame, Duration::ZERO);
+        }
+        let state = cache.entries.get_mut(&key).map(|entry| {
+            entry.used = frame;
+            entry.state.clone()
+        });
+        (state, cache.waited.1)
+    });
+    let (result, started) = match cached {
+        Some(MermaidState::Pending(result, started)) => (result, started),
+        Some(finished) => return finished,
+        None => {
+            // Crisp on Retina. The bitmap is bounded on its longer side, so a
+            // huge diagram cannot allocate a gigantic texture.
+            let scale = ctx.pixels_per_point() * 1.2;
+            let rasterize = move |svg: String| {
+                let raster = crate::svg::rasterize(&svg, scale, 2048.0)?;
+                let size = [
+                    raster.pixmap.width() as usize,
+                    raster.pixmap.height() as usize,
+                ];
+                Some((
+                    egui::ColorImage::from_rgba_premultiplied(size, raster.pixmap.data()),
+                    Vec2::new(raster.width, raster.height),
+                ))
+            };
+            let wake = ctx.clone();
+            match diagram::spawn(src.to_owned(), mermaid_theme(), rasterize, move || {
+                wake.request_repaint();
+            }) {
+                Some(result) => (Arc::new(Mutex::new(result)), Instant::now()),
+                None => {
+                    // All workers are busy; try again soon.
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    let (_, never) = std::sync::mpsc::channel();
+                    return MermaidState::Pending(Arc::new(Mutex::new(never)), Instant::now());
+                }
+            }
+        }
+    };
 
-    let rendered = rasterize_mermaid(ctx, src);
+    let before = Instant::now();
+    let received = match result.lock() {
+        Ok(receiver) => receiver.recv_timeout(MERMAID_WAIT.saturating_sub(waited)),
+        Err(_) => Err(RecvTimeoutError::Disconnected),
+    };
+    let state = match received {
+        Ok((image, size)) => MermaidState::Ready(MermaidTexture {
+            handle: ctx.load_texture(
+                format!("mermaid:{key}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            ),
+            size,
+        }),
+        Err(RecvTimeoutError::Timeout) if started.elapsed() < diagram::TIMEOUT => {
+            ctx.request_repaint_after(diagram::TIMEOUT.saturating_sub(started.elapsed()));
+            MermaidState::Pending(result, started)
+        }
+        Err(_) => MermaidState::Failed,
+    };
     ctx.data_mut(|d| {
         let cache = d.get_temp_mut_or_default::<MermaidCache>(cache_id);
+        cache.waited.1 += before.elapsed();
         if cache.entries.len() >= MERMAID_CACHE_LIMIT {
-            cache.entries.clear();
+            cache.entries.retain(|_, entry| entry.used + 1 >= frame);
         }
-        cache.entries.insert(key, rendered.clone());
+        let entry = MermaidEntry {
+            state: state.clone(),
+            used: frame,
+        };
+        cache.entries.insert(key, entry);
     });
-    rendered
-}
-
-/// Runs the pure-Rust Mermaid renderer and rasterizes its SVG. The bitmap is
-/// bounded on its longer side, so a huge Gantt diagram cannot allocate a
-/// gigantic texture.
-fn rasterize_mermaid(ctx: &egui::Context, src: &str) -> Option<MermaidTexture> {
-    let svg = mermaid_svg::render_with(src, &mermaid_theme()).ok()?;
-    // Crisp on Retina.
-    let raster = crate::svg::rasterize(&svg, ctx.pixels_per_point() * 1.2, 2048.0)?;
-    let (w, h) = (raster.pixmap.width(), raster.pixmap.height());
-    let color_image =
-        egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], raster.pixmap.data());
-    let handle = ctx.load_texture(
-        format!("mermaid:{}:{w}x{h}", hash_key(src)),
-        color_image,
-        egui::TextureOptions::LINEAR,
-    );
-    Some(MermaidTexture {
-        handle,
-        size: Vec2::new(raster.width, raster.height),
-    })
+    state
 }
 
 /// Resolves an image URL to the URI handed to the image loaders.
@@ -9170,11 +9793,84 @@ fn wiki_target_response(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.clicked()
-        && let Some(path) = resolve_link_target(target, base_dir, true)
+        && let Some(link) = LinkRequest::from_url(target, base_dir, true)
     {
-        queue_open_document(ui, path);
+        queue_link(ui, link);
     }
     response
+}
+
+/// Modal question with `buttons` (label, emphasized) from right to left. Enter
+/// presses the first one. Returns the pressed button, `Some(None)` for Esc or a
+/// click outside, and `None` while the dialog is open.
+fn choice_modal(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    message: &str,
+    buttons: &[(&str, bool)],
+) -> Option<Option<usize>> {
+    let mut choice = None;
+    let width = (ctx.content_rect().width() - 200.0).clamp(400.0, 560.0);
+    let modal = egui::Modal::new(egui::Id::unique(("choice_modal", id)))
+        .backdrop_color(Color32::from_black_alpha(150))
+        .frame(modal_frame())
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(
+                RichText::new(title)
+                    .font(bold_font(19.0))
+                    .color(palette().text),
+            );
+            ui.add_space(12.0);
+            ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 260.0).max(80.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(message).size(15.0).color(palette().text));
+                });
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().button_padding = Vec2::new(18.0, 7.0);
+                for (index, (label, primary)) in buttons.iter().enumerate() {
+                    if modal_button(ui, label, 14.5, *primary, 110.0).clicked() {
+                        choice = Some(Some(index));
+                    }
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                choice = Some(Some(0));
+            }
+        });
+    if choice.is_none() && modal.should_close() {
+        choice = Some(None);
+    }
+    choice
+}
+
+/// `handle_shortcuts` zooms the text; egui would also scale the whole window on
+/// the same keys.
+fn disable_window_zoom(ctx: &egui::Context) {
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
+}
+
+/// Opens this window's recovery session and finds those of crashed windows.
+fn start_recovery() -> (Option<Recovery>, Vec<Orphan>) {
+    let Some(dir) = crate::files::state_dir() else {
+        return (None, Vec::new());
+    };
+    match Recovery::start(&dir.join("recovery")) {
+        Ok((recovery, orphans)) => (Some(recovery), orphans),
+        Err(e) => {
+            log::warn!("crash recovery is not available: {e}");
+            (None, Vec::new())
+        }
+    }
+}
+
+/// True if opening `path` cannot start a program.
+fn is_harmless(path: &Path) -> bool {
+    is_markdown(path) || crate::system::is_passive(path)
 }
 
 /// Magnification shown in the toolbar, relative to [`DEFAULT_FONT_SIZE`].
@@ -9291,24 +9987,41 @@ impl eframe::App for App {
     /// Panel order matters: top and bottom panels claim their space first,
     /// then side panels, and the central panel fills the remainder.
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+
+    /// Called when the app ends, also by Cmd+Q and at logout.
+    fn on_exit(&mut self) {
+        if self.settings_changed.take().is_some() {
+            self.settings.save_preferences();
+        }
+        // Text that is still unsaved here (the system is shutting down) stays
+        // in the recovery folder.
+        if let Some(recovery) = &mut self.recovery {
+            recovery.write_immediately();
+        }
+        self.sync_recovery();
+        self.recovery = None;
+    }
+}
+
+impl App {
+    /// Draws one frame and handles its input.
+    fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
         self.guard_window_close(&ctx);
 
         // While a modal is open it owns the input: no document shortcuts, no
         // split/view changes behind it.
-        if self.image_viewer.is_none()
-            && !self.close_dialog
-            && !self.weasyprint_dialog
-            && !self.about_dialog
-            && self.pending_tab_close.is_none()
-        {
+        if !self.modal_open() {
             self.handle_shortcuts(&ctx);
         }
         self.handle_dropped_files(&ctx);
         #[cfg(target_os = "macos")]
         self.handle_macos_open();
         self.poll_export(&ctx);
+        self.sync_disk(&ctx);
         self.sync_window_title(&ctx);
 
         self.toolbar(ui);
@@ -9316,6 +10029,7 @@ impl eframe::App for App {
             self.find_bar(ui);
         }
         self.tab_bar(ui);
+        self.conflict_bar(ui);
         self.status_bar(ui);
         if self.outline_open {
             self.outline_panel(ui);
@@ -9330,8 +10044,9 @@ impl eframe::App for App {
             ViewMode::Editor => self.editor_central(ui),
         }
         // A link click in the preview may target another document.
-        if let Some(path) = ctx.data_mut(|data| data.remove_temp::<PathBuf>(pending_open_id())) {
-            self.open_linked_path(path);
+        if let Some(link) = ctx.data_mut(|data| data.remove_temp::<LinkRequest>(pending_open_id()))
+        {
+            self.follow_link(link);
         }
         set_preview_find(None);
         if let Some((_, _, at)) = &self.status {
@@ -9341,7 +10056,351 @@ impl eframe::App for App {
         self.show_about_dialog(&ctx);
         self.show_close_dialog(&ctx);
         self.show_tab_close_dialog(&ctx);
-        self.show_weasyprint_dialog(&ctx);
+        self.show_open_dialog(&ctx);
+        if self.orphans.is_empty() {
+            self.show_weasyprint_dialog(&ctx);
+        } else {
+            self.show_recovery_dialog(&ctx);
+        }
+
+        for doc in std::mem::take(&mut self.closed_docs) {
+            ctx.data_mut(|data| {
+                data.remove::<egui::widgets::text_edit::TextEditState>(editor_id(doc));
+            });
+        }
+        if let Some(wait) = self.sync_recovery() {
+            ctx.request_repaint_after(wait);
+        }
+        self.sync_settings(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod document_safety_tests {
+    use super::tab_tests::test_app;
+    use super::*;
+    use crate::files::test_dir;
+
+    /// Drives [`App::show`] without a window, one second per frame.
+    struct Window {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+    }
+
+    impl Window {
+        fn new(app: App) -> Self {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx);
+            disable_window_zoom(&ctx);
+            install_system_fonts(&ctx);
+            let time = 0.0;
+            Self { ctx, app, time }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 1.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1200.0, 900.0),
+                )),
+                time: Some(self.time),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
+            output.textures_delta.clear();
+            output
+        }
+
+        fn press(&mut self, key: egui::Key, modifiers: Modifiers) {
+            self.frame(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ]);
+            self.frame(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+
+        /// Moving the caret is an undo step of its own, so one is not enough.
+        fn undo_all(&mut self) {
+            for _ in 0..4 {
+                self.press(egui::Key::Z, Modifiers::COMMAND);
+            }
+        }
+
+        fn focus_editor(&mut self) {
+            self.app.jump_line = Some(EditorJump {
+                line: 1,
+                focus: true,
+            });
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+        }
+    }
+
+    /// Undo in one tab used to paste the text of another tab.
+    #[test]
+    fn undo_stays_in_its_document() {
+        let mut app = test_app();
+        app.mode = ViewMode::Editor;
+        app.text = "first\n".into();
+        app.reparse();
+        app.add_tab(TabState::from_text("second\n".into(), None));
+        app.switch_tab(0);
+        let mut window = Window::new(app);
+        window.focus_editor();
+        window.frame(vec![egui::Event::Text("X".into())]);
+        for _ in 0..3 {
+            window.frame(Vec::new());
+        }
+        assert_eq!(window.app.text, "Xfirst\n");
+
+        window.app.switch_tab(1);
+        window.focus_editor();
+        window.undo_all();
+        assert_eq!(window.app.text, "second\n");
+        assert!(!window.app.dirty);
+
+        // The history of the first document is still there.
+        window.app.switch_tab(0);
+        window.focus_editor();
+        window.undo_all();
+        assert_eq!(window.app.text, "first\n");
+    }
+
+    #[test]
+    fn closing_a_tab_drops_its_editor_state() {
+        type State = egui::widgets::text_edit::TextEditState;
+        let mut app = test_app();
+        app.mode = ViewMode::Editor;
+        let doc = app.doc_id;
+        let mut window = Window::new(app);
+        window.focus_editor();
+        assert!(State::load(&window.ctx, editor_id(doc)).is_some());
+        window.app.close_tab(0);
+        window.frame(Vec::new());
+        assert!(State::load(&window.ctx, editor_id(doc)).is_none());
+    }
+
+    #[test]
+    fn zoom_shortcuts_change_only_the_text_size() {
+        let mut window = Window::new(test_app());
+        window.press(egui::Key::Plus, Modifiers::COMMAND);
+        window.frame(Vec::new());
+        assert_eq!(window.app.font_size, DEFAULT_FONT_SIZE + 1.0);
+        assert_eq!(window.ctx.zoom_factor(), 1.0);
+    }
+
+    /// An app with `body` opened from a file in a new folder.
+    fn open_file(tag: &str, body: &str) -> (App, PathBuf) {
+        let path = test_dir(tag).join("note.md");
+        std::fs::write(&path, body).unwrap();
+        let mut app = test_app();
+        app.open_path(path.clone());
+        (app, path)
+    }
+
+    fn remove(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn edit(app: &mut App, text: &str) {
+        app.text = text.into();
+        app.dirty = true;
+        app.reparse();
+    }
+
+    #[test]
+    fn a_changed_file_is_reloaded_at_the_same_position() {
+        let (mut app, path) = open_file("reload", "# Old\n");
+        app.scroll_offset = 120.0;
+        std::fs::write(&path, "# New text\n").unwrap();
+        assert!(app.check_disk());
+        assert_eq!(app.text, "# New text\n");
+        assert_eq!(app.doc.title.as_deref(), Some("New text"));
+        assert_eq!(app.scroll_offset, 120.0);
+        assert!(!app.dirty && app.conflict.is_none());
+        assert!(!app.check_disk());
+        remove(&path);
+    }
+
+    #[test]
+    fn unsaved_text_and_a_changed_file_are_never_overwritten_silently() {
+        let (mut app, path) = open_file("conflict", "old\n");
+        edit(&mut app, "mine\n");
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        assert!(!app.do_save());
+        assert!(app.conflict.is_some());
+        assert_eq!(app.text, "mine\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs, longer\n");
+
+        // "Keep my version" allows the next save.
+        app.disk = app.conflict.take();
+        assert!(app.do_save());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine\n");
+        // Our own save is not a change by another program.
+        assert!(!app.check_disk() && app.conflict.is_none());
+        remove(&path);
+    }
+
+    #[test]
+    fn a_file_with_the_same_text_is_not_a_conflict() {
+        let (mut app, path) = open_file("touched", "same\n");
+        edit(&mut app, "mine\n");
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        app.check_disk();
+        assert!(app.conflict.is_none() && app.dirty);
+        assert_eq!(app.disk.unwrap().stamp, DiskStamp::of(&path).unwrap());
+        remove(&path);
+    }
+
+    #[test]
+    fn the_conflict_bar_appears_through_the_watcher() {
+        let (mut app, path) = open_file("bar", "old\n");
+        app.watcher = Some(Watcher::start(|| {}));
+        let mut window = Window::new(app);
+        window.frame(Vec::new());
+        edit(&mut window.app, "mine\n");
+        std::fs::write(&path, "theirs, longer\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while window.app.conflict.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            window.frame(Vec::new());
+        }
+        assert!(window.app.conflict.is_some());
+        let output = window.frame(Vec::new());
+        assert!(tab_tests::all_text(&output.shapes).contains("Keep my version"));
+        remove(&path);
+    }
+
+    #[test]
+    fn unsaved_documents_come_back_after_a_crash() {
+        let root = test_dir("app-recovery");
+        let (mut app, path) = open_file("recover", "old\n");
+        app.recovery = Some(Recovery::start(&root).unwrap().0);
+        edit(&mut app, "unsaved ünïcode\n");
+        app.add_tab(TabState::from_text("clean\n".into(), None));
+        app.sync_recovery();
+        app.recovery.take().unwrap().crash();
+
+        let mut app = test_app();
+        let (recovery, orphans) = Recovery::start(&root).unwrap();
+        app.recovery = Some(recovery);
+        app.orphans = orphans;
+        assert!(app.modal_open());
+        app.finish_recovery(true);
+        assert_eq!(app.text, "unsaved ünïcode\n");
+        assert_eq!(app.path.as_deref(), Some(path.as_path()));
+        assert!(app.dirty && !app.modal_open());
+        assert_eq!(app.dirty_count(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+
+        // A second crash right after restoring must not lose the text.
+        app.recovery.take().unwrap().crash();
+        let (recovery, orphans) = Recovery::start(&root).unwrap();
+        assert_eq!(orphans.len(), 1);
+        drop(orphans);
+
+        // Saving makes the copy obsolete.
+        app.recovery = Some(recovery);
+        assert!(app.do_save());
+        app.sync_recovery();
+        app.recovery = None;
+        let mut app = test_app();
+        app.orphans = Recovery::start(&root).unwrap().1;
+        app.recovery = Some(Recovery::start(&root).unwrap().0);
+        app.finish_recovery(false);
+        app.recovery = None;
+        assert!(Recovery::start(&root).unwrap().1.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        remove(&path);
+    }
+
+    /// The file changed after the crash: the restored text must not replace it
+    /// without asking.
+    #[test]
+    fn a_restored_draft_notices_a_newer_file() {
+        let (app, path) = open_file("recover-newer", "old\n");
+        let draft = Draft {
+            path: Some(path.clone()),
+            text: "draft\n".into(),
+            encoding: app.encoding,
+            disk: app.disk,
+        };
+        std::fs::write(&path, "newer than the draft\n").unwrap();
+        let mut app = test_app();
+        app.restore_draft(draft);
+        assert!(!app.do_save());
+        assert!(app.conflict.is_some());
+        remove(&path);
+    }
+
+    #[test]
+    fn heading_links_scroll_within_and_across_documents() {
+        let (mut app, path) = open_file("anchors", "# One\n\n[go](#two)\n\n## Two\n");
+        let folder = path.parent().unwrap();
+        std::fs::write(folder.join("other.md"), "# A\n\ntext\n\n## Über uns\n").unwrap();
+
+        app.follow_link(LinkRequest::from_url("#two", Some(folder), false).unwrap());
+        assert_eq!(app.preview_line, Some(5));
+        app.follow_link(LinkRequest::from_url("#nope", Some(folder), false).unwrap());
+        assert!(app.status.as_ref().is_some_and(|(_, error, _)| *error));
+
+        let wiki = LinkRequest::from_url("other#Über uns", Some(folder), true).unwrap();
+        app.follow_link(wiki);
+        assert_eq!(app.path.as_deref(), Some(folder.join("other.md").as_path()));
+        assert_eq!(app.preview_line, Some(5));
+        remove(&path);
+    }
+
+    #[test]
+    fn table_of_contents_entries_are_links() {
+        let mut app = test_app();
+        app.text = "[TOC]\n\n# One\n\n## Two\n".into();
+        app.reparse();
+        let mut window = Window::new(app);
+        window.frame(Vec::new());
+        let output = window.frame(Vec::new());
+        let pos = tab_tests::find_text_center(&output.shapes, "• Two").unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        window.frame(vec![egui::Event::PointerMoved(pos)]);
+        window.frame(vec![button(true), button(false)]);
+        assert_eq!(window.app.preview_line, Some(5));
+    }
+
+    /// A document must not start programs or contact servers on its own.
+    #[test]
+    fn programs_and_network_paths_need_confirmation() {
+        let (mut app, path) = open_file("programs", "x\n");
+        let folder = path.parent().unwrap();
+        std::fs::write(folder.join("setup.command"), "exit 1").unwrap();
+        for url in [
+            "setup.command",
+            "//server/share/a.md",
+            r"\\server\share\a.md",
+        ] {
+            app.follow_link(LinkRequest::from_url(url, Some(folder), false).unwrap());
+            assert!(app.confirm_open.take().is_some(), "{url}");
+        }
+        assert_eq!(resolve_link_target("//server/share/a", None, true), None);
+        remove(&path);
     }
 }
 
@@ -9627,6 +10686,11 @@ mod tab_tests {
         let mut app = App {
             text,
             doc,
+            doc_id: next_doc_id(),
+            disk: None,
+            conflict: None,
+            closed_docs: Vec::new(),
+            edited_doc: 0,
             path: None,
             encoding: crate::encoding::TextEncoding::Utf8,
             startup_base: None,
@@ -9668,6 +10732,12 @@ mod tab_tests {
             weasyprint_ready: false,
             open_glue_installed: false,
             about_dialog: false,
+            settings: SettingsStore::load_from(None),
+            settings_changed: None,
+            recovery: None,
+            orphans: Vec::new(),
+            watcher: None,
+            confirm_open: None,
         };
         app.store_active();
         app
@@ -9709,7 +10779,10 @@ mod tab_tests {
     }
 
     /// Finds the center of the first text shape containing `needle`.
-    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+    pub(super) fn find_text_center(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<egui::Pos2> {
         fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Pos2>) {
             match shape {
                 egui::Shape::Text(text) => {
@@ -9733,7 +10806,7 @@ mod tab_tests {
     }
 
     /// Collects every painted text run.
-    fn all_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+    pub(super) fn all_text(shapes: &[egui::epaint::ClippedShape]) -> String {
         fn walk(shape: &egui::Shape, out: &mut String) {
             match shape {
                 egui::Shape::Text(text) => {

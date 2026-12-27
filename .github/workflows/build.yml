@@ -1,0 +1,174 @@
+# Tests and packages MD-Viewer on macOS, Linux and Windows. Pushing a version
+# tag (`v1.2.3`) also publishes the packages as a GitHub release.
+name: Build
+
+on:
+  push:
+    branches: [main, "release/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.0"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-15 }
+          # The oldest supported Ubuntu: a binary built on a newer one would
+          # require a newer glibc.
+          - { name: Linux, os: ubuntu-22.04 }
+          - { name: Windows, os: windows-2022 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          test "$GITHUB_REF_NAME" = "v$version"
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            weasyprint fonts-dejavu-core fonts-ubuntu xvfb mesa-vulkan-drivers \
+            libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0
+
+      - name: Lint
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Package
+        if: runner.os != 'Windows'
+        run: ./build.sh --package
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\build_windows.ps1 -Package
+
+      # The app writes the window size to its settings once the window is up,
+      # so this proves that it starts and draws.
+      - name: Start the app
+        if: runner.os != 'Windows'
+        run: |
+          export HOME="$RUNNER_TEMP/home" MD_VIEWER_LOG_FILE="$RUNNER_TEMP/app.log" RUST_LOG=info
+          mkdir -p "$HOME"
+          if [ "$RUNNER_OS" = macOS ]; then
+            settings="$HOME/Library/Application Support/MD-Viewer/settings.json"
+            MD-Viewer.app/Contents/MacOS/MD-Viewer README.md &
+          else
+            unset XDG_CONFIG_HOME XDG_STATE_HOME
+            settings="$HOME/.config/md-viewer/settings.json"
+            xvfb-run -a target/release/md_viewer README.md &
+          fi
+          for _ in $(seq 60); do
+            sleep 1
+            if grep -A2 '"window": \[' "$settings" 2>/dev/null; then exit 0; fi
+          done
+          cat "$MD_VIEWER_LOG_FILE" "$settings" || true
+          exit 1
+
+      - name: Install, start and uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # Entries of another program that the installer must leave alone.
+          $apps = 'HKCU:\Software\RegisteredApplications'
+          $progids = 'HKCU:\Software\Classes\.md\OpenWithProgids'
+          foreach ($key in $apps, $progids) {
+            if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
+            New-ItemProperty -Path $key -Name 'OtherApp' -Value 'keep' -Force | Out-Null
+          }
+          function Assert-OtherApp {
+            foreach ($key in $apps, $progids) {
+              if ((Get-ItemProperty $key).OtherApp -ne 'keep') { throw "$key was emptied" }
+            }
+          }
+
+          $unpacked = Join-Path $env:RUNNER_TEMP 'unpacked'
+          Expand-Archive (Get-Item dist\*.zip).FullName $unpacked
+          $installer = (Get-ChildItem $unpacked -Recurse -Filter install_windows.ps1).FullName
+          & $installer
+          Assert-OtherApp
+          if ((Get-ItemProperty $progids).PSObject.Properties.Name -notcontains 'MDViewer.Markdown') {
+            throw 'MD-Viewer is not registered for .md'
+          }
+
+          $env:MD_VIEWER_LOG_FILE = Join-Path $env:RUNNER_TEMP 'app.log'
+          $env:RUST_LOG = 'info'
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\MD-Viewer\MD-Viewer.exe'
+          $settings = Join-Path $env:APPDATA 'md-viewer\settings.json'
+          $app = Start-Process $exe -ArgumentList 'README.md' -PassThru
+          $started = $false
+          for ($i = 0; $i -lt 60 -and -not $started; $i++) {
+            Start-Sleep 1
+            $started = (Test-Path $settings) -and
+              ((Get-Content $settings -Raw | ConvertFrom-Json).window.Count -eq 2)
+          }
+          if (-not $started) {
+            Write-Host "exited: $($app.HasExited) code: $($app.ExitCode)"
+            Get-Content $env:MD_VIEWER_LOG_FILE -ErrorAction SilentlyContinue
+            throw 'The window did not appear'
+          }
+          Get-Content $settings
+          Stop-Process -Id $app.Id
+          $app.WaitForExit()
+
+          & $installer -Uninstall
+          Assert-OtherApp
+          if (Test-Path $exe) { throw 'The program was not removed' }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: md-viewer-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          (cd dist && ls -l && sha256sum -c -- *.sha256)
+          # The checkout does not contain the message of an annotated tag.
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --notes-from-tag \
+            --title "MD-Viewer ${GITHUB_REF_NAME#v}"

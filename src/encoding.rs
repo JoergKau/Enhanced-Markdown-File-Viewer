@@ -31,6 +31,30 @@ impl TextEncoding {
             TextEncoding::Windows1252 => "Windows-1252",
         }
     }
+
+    /// Unique identifier stored in recovery drafts.
+    pub fn id(self) -> &'static str {
+        match self {
+            TextEncoding::Utf8 => "utf-8",
+            TextEncoding::Utf8Bom => "utf-8-bom",
+            TextEncoding::Utf16Le => "utf-16-le",
+            TextEncoding::Utf16Be => "utf-16-be",
+            TextEncoding::Windows1252 => "windows-1252",
+        }
+    }
+
+    /// Inverse of [`TextEncoding::id`].
+    pub fn from_id(id: &str) -> Option<Self> {
+        [
+            TextEncoding::Utf8,
+            TextEncoding::Utf8Bom,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+            TextEncoding::Windows1252,
+        ]
+        .into_iter()
+        .find(|encoding| encoding.id() == id)
+    }
 }
 
 /// Reads a Markdown/text file, detecting UTF-8, UTF-16 (BOM) and legacy

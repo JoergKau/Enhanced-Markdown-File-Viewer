@@ -27,6 +27,13 @@
 //! deterministic: the hook exists before AppKit can deliver the cold-start
 //! Apple Event.
 //!
+//! # Quitting
+//!
+//! Cmd+Q, the Dock menu and a logout call `terminate:`, which ends the process
+//! without a close request for the window. The same delegate therefore gets an
+//! `applicationShouldTerminate:` that cancels while there are unsaved changes
+//! and lets the UI ask first.
+//!
 //! The module is deliberately tiny, macOS-only and isolated: no other part of
 //! the app depends on Objective-C.
 
@@ -55,6 +62,16 @@ pub fn take_pending() -> Vec<PathBuf> {
     imp::take_pending()
 }
 
+/// Tells the delegate whether quitting would lose text.
+pub fn set_unsaved(unsaved: bool) {
+    imp::set_unsaved(unsaved);
+}
+
+/// True once after the user tried to quit with unsaved changes.
+pub fn take_quit_request() -> bool {
+    imp::take_quit_request()
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use objc2::ffi::{
@@ -66,6 +83,7 @@ mod imp {
     use std::ffi::CStr;
     use std::os::raw::c_char;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     /// Files received from macOS, waiting to be opened by the UI thread.
@@ -78,6 +96,17 @@ mod imp {
     /// the replacement is installed. A `OnceLock` cannot be poisoned, so the
     /// replacement always reaches winit's implementation.
     static ORIGINAL_SET_DELEGATE: OnceLock<Imp> = OnceLock::new();
+
+    static UNSAVED: AtomicBool = AtomicBool::new(false);
+    static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn set_unsaved(unsaved: bool) {
+        UNSAVED.store(unsaved, Ordering::Relaxed);
+    }
+
+    pub fn take_quit_request() -> bool {
+        QUIT_REQUESTED.swap(false, Ordering::Relaxed)
+    }
 
     pub fn set_context(ctx: eframe::egui::Context) {
         if let Ok(mut slot) = REPAINT.lock() {
@@ -158,7 +187,15 @@ mod imp {
                 c"B@:@".as_ptr(), // BOOL (self, _cmd, NSString*)
             )
             .as_bool();
-            if urls_added || file_added {
+            let quit_imp: Imp = std::mem::transmute(should_terminate as *const ());
+            let quit_added = class_addMethod(
+                cls,
+                Sel::register(c"applicationShouldTerminate:"),
+                quit_imp,
+                c"Q@:@".as_ptr(), // NSUInteger (self, _cmd, NSApplication*)
+            )
+            .as_bool();
+            if urls_added || file_added || quit_added {
                 log::info!("installed macOS open-document delegate methods");
             }
         }
@@ -179,6 +216,38 @@ mod imp {
             install_on_class(object_getClass(delegate) as *mut AnyClass);
             true
         }
+    }
+
+    /// `applicationShouldTerminate:` — cancels while there are unsaved changes
+    /// and brings the window to the front, where the UI then asks.
+    unsafe extern "C-unwind" fn should_terminate(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        app: *mut AnyObject,
+    ) -> usize {
+        const TERMINATE_CANCEL: usize = 0;
+        const TERMINATE_NOW: usize = 1;
+        if !UNSAVED.load(Ordering::Relaxed) {
+            return TERMINATE_NOW;
+        }
+        QUIT_REQUESTED.store(true, Ordering::Relaxed);
+        // SAFETY: AppKit passes the NSApplication on the main thread.
+        unsafe {
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![app, unhide: nil];
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+            let windows: *mut AnyObject = msg_send![app, windows];
+            let count: usize = msg_send![windows, count];
+            for i in 0..count {
+                let window: *mut AnyObject = msg_send![windows, objectAtIndex: i];
+                let minimized: bool = msg_send![window, isMiniaturized];
+                if minimized {
+                    let _: () = msg_send![window, deminiaturize: nil];
+                }
+            }
+        }
+        wake();
+        TERMINATE_CANCEL
     }
 
     /// `application:openURLs:` — receives an `NSArray<NSURL *>`.
@@ -250,8 +319,11 @@ mod imp {
         if let Ok(mut queue) = PENDING.lock() {
             queue.extend(paths);
         }
-        // The Apple Event arrives outside egui's event loop; wake the UI so
-        // the queue is drained on the next frame.
+        wake();
+    }
+
+    /// Requests a frame. AppKit calls the delegate outside egui's event loop.
+    fn wake() {
         if let Ok(slot) = REPAINT.lock()
             && let Some(ctx) = slot.as_ref()
         {
@@ -283,5 +355,11 @@ mod imp {
 
     pub fn take_pending() -> Vec<PathBuf> {
         Vec::new()
+    }
+
+    pub fn set_unsaved(_unsaved: bool) {}
+
+    pub fn take_quit_request() -> bool {
+        false
     }
 }

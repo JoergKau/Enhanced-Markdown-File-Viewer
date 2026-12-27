@@ -17,9 +17,16 @@ static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
 });
 
 /// usvg options backed by the shared, system-font-aware database.
+///
+/// `<image href="…">` only works with embedded `data:` images: a document must
+/// not make the app open other files or network shares.
 pub(crate) fn options() -> usvg::Options<'static> {
     usvg::Options {
         fontdb: FONTS.clone(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -57,4 +64,28 @@ pub(crate) fn rasterize(svg: &str, scale: f32, max_side: f32) -> Option<Raster> 
         width: natural.width(),
         height: natural.height(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture may not read other files.
+    #[test]
+    fn linked_files_are_not_loaded() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/md-viewer-256.png");
+        let svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\">\
+             <image href=\"{file}\" width=\"8\" height=\"8\"/></svg>"
+        );
+        let tree = usvg::Tree::from_str(&svg, &options()).unwrap();
+        assert!(!tree.root().has_children());
+        let defaults = usvg::Options::default();
+        assert!(
+            usvg::Tree::from_str(&svg, &defaults)
+                .unwrap()
+                .root()
+                .has_children()
+        );
+    }
 }

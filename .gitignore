@@ -5,6 +5,9 @@
 # artifacts, build output and OS files stay local and are never published.
 /*
 !/.gitignore
+!/.gitattributes
+!/.github/
+!/.cargo/
 !/Cargo.toml
 !/Cargo.lock
 !/build.sh

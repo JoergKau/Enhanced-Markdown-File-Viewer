@@ -1,0 +1,4 @@
+# Link the Visual C++ runtime into the Windows binary, so that it also starts on
+# a computer without the "Visual C++ Redistributable".
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

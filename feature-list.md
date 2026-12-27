@@ -52,7 +52,13 @@ winit and pulldown-cmark.
   Segoe UI/CJK collections on Windows, SF Pro and the egui fallbacks on macOS),
   with run-level bidi ordering for mixed-direction text.
 - Relative `.md` links, wiki-links and wiki embeds open in tabs; `![[Note]]`
-  transclusion is cycle-safe. Local files open with the system handler.
+  transclusion is cycle-safe. Heading links (`#heading`, `other.md#heading`,
+  `[[Note#Heading]]`) and `[TOC]` entries scroll to their section.
+- Local files open with the system handler. Programs, unknown file types and
+  files on other computers ask for confirmation first, and images on network
+  shares are not loaded automatically.
+- Mermaid diagrams are drawn in the background with a time limit, so a faulty
+  one cannot block the window.
 - Remote images are fetched with `curl` (HTTP/HTTPS only, no loopback or
   link-local hosts, redirects restricted) and capped at 25 MB / 40 megapixels.
 - Every image and formula texture stays within the GPU's texture limit:
@@ -62,7 +68,13 @@ winit and pulldown-cmark.
 
 ## Files
 
-- Native open, save and save-as dialogs; drag & drop.
+- Native open, save and save-as dialogs; drag & drop; a **Recent** menu with the
+  last ten files.
+- **Crash recovery** — unsaved documents, also untitled ones, are backed up
+  every two seconds while you type and offered on the next launch.
+- **External changes** — an open file that another program changed is reloaded
+  at the same position. With unsaved changes you choose which version to keep.
+- Saves are atomic: an interrupted save leaves the previous file intact.
 - macOS: Finder double-click and **Open With** work on cold start and for a
   running instance (Apple Events forwarded through a delegate hook).
 - Linux: the `.desktop` entry registers MD-Viewer for `text/markdown` and
@@ -94,11 +106,14 @@ winit and pulldown-cmark.
   weasyprint.org or `pip install weasyprint` on Windows) — no fallback writer.
   When it is missing, the button is greyed out and an onboarding dialog offers
   the platform's install command and a re-check.
-- PDF output follows GFM; preview-only extensions are printed as source.
+- Preview and PDF share one parser, so callouts, definition lists, highlights,
+  sub/superscript, table alignment and front matter come out the same. Headings,
+  `[TOC]` entries and footnotes are linked. Embedded notes are printed as a label.
 
 ## User interface
 
-- Permanent **dark** slate/charcoal theme plus a warm **Paper** light theme.
+- **Dark** slate/charcoal theme plus a warm **Paper** light theme. Theme, zoom and
+  window size are remembered.
 - macOS uses SF Pro for UI and Markdown and SF Mono for code (Helvetica Neue
   fallback); Linux uses Ubuntu Sans and Ubuntu Sans Mono with Noto/DejaVu
   fallbacks; Windows uses Segoe UI with Consolas for code and the Windows CJK /
@@ -116,8 +131,8 @@ winit and pulldown-cmark.
 - macOS: arm64, macOS 11+. Linux: x86_64, built against Ubuntu 26.04 and
   running on any desktop Linux with X11/Wayland and Vulkan. Windows: x64,
   Windows 10/11.
-- 204 unit/integration tests on macOS (201 on Linux and Windows) plus an
-  ignored deep render pass; zero build, clippy and rustfmt warnings on macOS,
+- More than 230 unit/integration tests on every platform plus an ignored deep
+  render pass; zero build, clippy and rustfmt warnings on macOS,
   and the same sources check cleanly for the Linux and Windows targets.
 - Packaging: `build_app.sh` creates a signed/notarizable `.app` and
   `dist/md-viewer-<version>-macos.zip` with SHA-256 checksum; `build_linux.sh`

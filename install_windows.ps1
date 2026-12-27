@@ -113,6 +113,15 @@ function Find-FirstPath([string[]]$Candidates) {
     return $null
 }
 
+# Creates a registry key and leaves an existing one alone. `New-Item -Force`
+# must not be used for that: it deletes the existing key with all its values,
+# also those of other programs (for example in `RegisteredApplications`).
+function Confirm-RegistryKey([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -Path $Path -Force | Out-Null
+    }
+}
+
 function Install-App {
     $sourceExe = Find-FirstPath @(
         (Join-Path $SourceDir $ExeName),
@@ -163,43 +172,43 @@ function Install-App {
 
     # ProgId: the document type Explorer opens.
     $progKey = "HKCU:\Software\Classes\$ProgId"
-    New-Item -Path $progKey -Force | Out-Null
+    Confirm-RegistryKey $progKey
     Set-ItemProperty -Path $progKey -Name '(default)' -Value 'Markdown Document'
-    New-Item -Path "$progKey\DefaultIcon" -Force | Out-Null
+    Confirm-RegistryKey "$progKey\DefaultIcon"
     Set-ItemProperty -Path "$progKey\DefaultIcon" -Name '(default)' -Value $iconRef
-    New-Item -Path "$progKey\shell\open\command" -Force | Out-Null
+    Confirm-RegistryKey "$progKey\shell\open\command"
     Set-ItemProperty -Path "$progKey\shell\open\command" -Name '(default)' -Value "`"$exe`" `"%1`""
 
     # Offer MD-Viewer in Explorer's "Open with" menu (never force the default;
     # Windows lets the user choose under Settings > Apps > Default apps).
     foreach ($ext in $Extensions) {
         $openWith = "HKCU:\Software\Classes\$ext\OpenWithProgids"
-        New-Item -Path $openWith -Force | Out-Null
+        Confirm-RegistryKey $openWith
         New-ItemProperty -Path $openWith -Name $ProgId -Value '' -PropertyType String -Force | Out-Null
     }
 
     # Registered application with capabilities, so MD-Viewer also appears in
     # Settings > Default apps and can be picked for the Markdown extensions.
     $capabilities = "HKCU:\Software\MD-Viewer\Capabilities"
-    New-Item -Path $capabilities -Force | Out-Null
+    Confirm-RegistryKey $capabilities
     New-ItemProperty -Path $capabilities -Name 'ApplicationName' -Value $AppName -PropertyType String -Force | Out-Null
     New-ItemProperty -Path $capabilities -Name 'ApplicationDescription' -Value 'Native Markdown editor and viewer with live preview and PDF export.' -PropertyType String -Force | Out-Null
     New-ItemProperty -Path $capabilities -Name 'ApplicationIcon' -Value $iconRef -PropertyType String -Force | Out-Null
-    New-Item -Path "$capabilities\FileAssociations" -Force | Out-Null
+    Confirm-RegistryKey "$capabilities\FileAssociations"
     foreach ($ext in $Extensions) {
         New-ItemProperty -Path "$capabilities\FileAssociations" -Name $ext -Value $ProgId -PropertyType String -Force | Out-Null
     }
-    New-Item -Path 'HKCU:\Software\RegisteredApplications' -Force | Out-Null
+    Confirm-RegistryKey 'HKCU:\Software\RegisteredApplications'
     New-ItemProperty -Path 'HKCU:\Software\RegisteredApplications' -Name $AppName -Value 'Software\MD-Viewer\Capabilities' -PropertyType String -Force | Out-Null
 
     # Explorer's "Open with > Choose another app" also lists this key.
     $appKey = "HKCU:\Software\Classes\Applications\$ExeName"
-    New-Item -Path "$appKey\shell\open\command" -Force | Out-Null
+    Confirm-RegistryKey "$appKey\shell\open\command"
     Set-ItemProperty -Path "$appKey\shell\open\command" -Name '(default)' -Value "`"$exe`" `"%1`""
-    New-Item -Path "$appKey\DefaultIcon" -Force | Out-Null
+    Confirm-RegistryKey "$appKey\DefaultIcon"
     Set-ItemProperty -Path "$appKey\DefaultIcon" -Name '(default)' -Value $iconRef
     New-ItemProperty -Path $appKey -Name 'FriendlyAppName' -Value $AppName -PropertyType String -Force | Out-Null
-    New-Item -Path "$appKey\SupportedTypes" -Force | Out-Null
+    Confirm-RegistryKey "$appKey\SupportedTypes"
     foreach ($ext in $Extensions) {
         New-ItemProperty -Path "$appKey\SupportedTypes" -Name $ext -Value '' -PropertyType String -Force | Out-Null
     }

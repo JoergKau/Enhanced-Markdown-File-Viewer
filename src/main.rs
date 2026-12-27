@@ -26,12 +26,18 @@
 //! * [`ui`] draws the editor, preview, tab strip, toolbar and status bar with
 //!   egui. It also owns the per-platform look (SF Pro/SF Mono on macOS,
 //!   Ubuntu Sans/Ubuntu Sans Mono on Linux).
-//! * [`html_export`] renders the raw Markdown source as print-ready HTML
-//!   (print pipeline: preprocessors, sanitizer, print template with
-//!   `.markdown-body` CSS, plus typeset math and Mermaid images).
+//! * [`html_export`] writes the document model as print-ready HTML (sanitizer,
+//!   print template with `.markdown-body` CSS, typeset math and Mermaid
+//!   images).
 //! * [`export`] invokes the `weasyprint` CLI on that HTML and writes the PDF
 //!   only on success; a missing or failing WeasyPrint is reported as an error.
 //! * [`encoding`] decodes UTF-8/UTF-16/legacy files before parsing.
+//! * [`diagram`] draws Mermaid diagrams on worker threads with a time limit.
+//! * [`files`] saves documents atomically and knows the app's own folders.
+//! * [`settings`] remembers theme, zoom, window size and recent files.
+//! * [`recovery`] backs up unsaved documents and finds them after a crash.
+//! * [`watcher`] notices files changed by other programs.
+//! * [`links`] holds the URL helpers shared by preview and PDF.
 //! * [`system`] opens local files and the print-preview PDF with the desktop's
 //!   default handler (`open`, `xdg-open` or `ShellExecuteW`).
 //! * `macos_open` integrates the Finder "Open With" Apple Events (macOS).
@@ -45,9 +51,8 @@
 //! 1. The user types into `App::text` (a `String`) for the active tab.
 //! 2. On every change, `App::reparse()` calls [`parser::parse`] and replaces
 //!    `App::doc`.
-//! 3. The preview renders `App::doc`; the PDF export renders the raw
-//!    `App::text` through the ported print pipeline (see
-//!    [`html_export`]), so both views follow the same source. Inactive tabs
+//! 3. The preview renders `App::doc`; the PDF export parses `App::text` with
+//!    the same parser (see [`html_export`]), so both show the same document. Inactive tabs
 //!    are kept as snapshots in `App::tabs`.
 //!
 //! ## Rendering stack
@@ -71,9 +76,12 @@
 //! * New platform integration: add a module in `macos_*.rs` style, gate it
 //!   with `#[cfg(target_os = ...)]` and keep the UI call sites cfg-gated too.
 
+mod diagram;
 mod encoding;
 mod export;
+mod files;
 mod html_export;
+mod links;
 #[cfg(target_os = "macos")]
 mod macos_about;
 #[cfg(target_os = "macos")]
@@ -81,11 +89,14 @@ mod macos_open;
 #[cfg(target_os = "macos")]
 mod macos_print;
 mod parser;
+mod recovery;
+mod settings;
 mod svg;
 mod system;
 #[cfg(test)]
 mod test_fixtures;
 mod ui;
+mod watcher;
 
 use eframe::egui;
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
@@ -141,10 +152,17 @@ fn main() {
     let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/AppIcon-1024.png"))
         .expect("bundled app icon must be a valid PNG");
 
+    let settings = settings::SettingsStore::load();
+    // The upper limit keeps a damaged settings file from requesting a window
+    // larger than any texture.
+    let [width, height] = settings.current.window.unwrap_or([1280.0, 860.0]);
+    let size = [width.clamp(680.0, 8000.0), height.clamp(440.0, 8000.0)];
+
     let viewport = egui::ViewportBuilder::default()
         .with_title("MD-Viewer")
         .with_icon(app_icon)
-        .with_inner_size([1280.0, 860.0])
+        .with_inner_size(size)
+        .with_maximized(settings.current.maximized)
         .with_min_inner_size([680.0, 440.0]);
     // On Linux the desktop integration id must match `StartupWMClass` in the
     // .desktop file so GNOME/KDE can associate the running window. It must
@@ -161,13 +179,17 @@ fn main() {
     };
 
     // Optional first argument: open that file at startup.
-    let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // Absolute, so that links, saving and the recent files do not depend on
+    // the working directory.
+    let initial = std::env::args_os()
+        .nth(1)
+        .map(|arg| std::path::absolute(&arg).unwrap_or_else(|_| arg.into()));
 
     eframe::run_native(
         "MD-Viewer",
         native_options,
         // The app state is created lazily on the first frame.
-        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, initial)))),
+        Box::new(move |cc| Ok(Box::new(ui::App::new(cc, initial, settings)))),
     )
     .expect("eframe: failed to start the GUI");
 }

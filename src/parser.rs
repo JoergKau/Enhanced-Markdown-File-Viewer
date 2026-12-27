@@ -72,7 +72,7 @@
 use pulldown_cmark::{
     Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 // ---------------------------------------------------------------------------
 // Model
@@ -364,6 +364,9 @@ pub enum Block {
         /// 1..=6
         level: u8,
         inlines: Vec<Inline>,
+        /// Unique link target (`[text](#id)`): the explicit `{#id}` or the
+        /// GitHub-style slug of the text.
+        id: String,
     },
     /// Paragraph.
     Paragraph(Vec<Inline>),
@@ -415,8 +418,8 @@ pub enum Block {
     },
     /// `<video>`, `<audio>` or `<iframe>` embedded media placeholder.
     Media { kind: String, url: String },
-    /// Generated table of contents (`[TOC]`).
-    Toc(Vec<(u8, String)>),
+    /// Generated table of contents (`[TOC]`): level, text and heading id.
+    Toc(Vec<(u8, String, String)>),
     /// Pandoc/Quarto fenced div (`::: warning`) or MkDocs admonition.
     FencedDiv {
         /// Raw class/info string from the opening fence (e.g. `warning`).
@@ -526,6 +529,33 @@ pub struct Document {
 }
 
 impl Document {
+    /// Source line of the heading that `[text](#anchor)` points to. For a
+    /// heading inside a container this is the line of the container.
+    ///
+    /// The anchor may be percent-encoded, and Obsidian links use the heading
+    /// text itself (`[[#My heading]]`).
+    pub fn anchor_line(&self, anchor: &str) -> Option<usize> {
+        fn contains(block: &Block, wanted: &str) -> bool {
+            match block {
+                Block::Heading { id, .. } => id == wanted,
+                _ => block
+                    .nested_blocks()
+                    .is_some_and(|inner| inner.iter().any(|block| contains(block, wanted))),
+            }
+        }
+        let anchor = crate::links::percent_decode(anchor);
+        if anchor.is_empty() || anchor.eq_ignore_ascii_case("top") {
+            return Some(1);
+        }
+        [heading_slug(&anchor), anchor]
+            .iter()
+            .rev()
+            .find_map(|wanted| {
+                let index = self.blocks.iter().position(|b| contains(b, wanted))?;
+                self.block_lines.get(index).copied()
+            })
+    }
+
     /// Plain text of the given blocks: one line per heading or paragraph, the
     /// summary of every other block. Used by tests.
     #[cfg(test)]
@@ -753,17 +783,17 @@ fn json_scalar(value: &serde_json::Value) -> String {
 }
 
 /// Removes Pandoc/Markdown-Extra heading attributes such as `{#id .class}`
-/// from the displayed heading text.
-fn strip_heading_attributes(inlines: &mut [Inline]) {
+/// from the displayed heading text. Returns the id, or an empty string.
+fn strip_heading_attributes(inlines: &mut [Inline]) -> String {
     let Some(Inline::Text(text)) = inlines.last_mut() else {
-        return;
+        return String::new();
     };
     let trimmed = text.trim_end();
     if !trimmed.ends_with('}') {
-        return;
+        return String::new();
     }
     let Some(start) = trimmed.rfind('{') else {
-        return;
+        return String::new();
     };
     let attributes = &trimmed[start + 1..trimmed.len() - 1];
     let has_attribute_token = attributes
@@ -778,9 +808,55 @@ fn strip_heading_attributes(inlines: &mut [Inline]) {
                 )
         })
     {
-        return;
+        return String::new();
     }
+    let id = attributes
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix('#'))
+        .unwrap_or_default()
+        .to_string();
     *text = trimmed[..start].trim_end().to_string();
+    id
+}
+
+/// GitHub-style anchor of a heading text: lowercase, spaces become dashes and
+/// punctuation is dropped.
+pub(crate) fn heading_slug(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter_map(|c| match c {
+            c if c.is_whitespace() => Some('-'),
+            c if c.is_alphanumeric() || matches!(c, '-' | '_') => Some(c),
+            _ => None,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Gives every heading without an explicit id its slug. Repeated ones get
+/// `-1`, `-2`, … like on GitHub.
+fn assign_heading_ids(blocks: &mut [Block], used: &mut HashMap<String, usize>) {
+    for block in blocks {
+        if let Block::Heading { inlines, id, .. } = block {
+            let base = if id.is_empty() {
+                heading_slug(&inlines.iter().map(Inline::plain_text).collect::<String>())
+            } else {
+                std::mem::take(id)
+            };
+            // `used` counts the suffixes given out, so a document with many
+            // equal headings does not try each number again.
+            let mut unique = base.clone();
+            while used.contains_key(&unique) {
+                let count = used.entry(base.clone()).or_default();
+                *count += 1;
+                unique = format!("{base}-{count}");
+            }
+            used.insert(unique.clone(), 0);
+            *id = unique;
+        } else if let Some(inner) = block.nested_blocks_mut() {
+            assign_heading_ids(inner, used);
+        }
+    }
 }
 
 /// Expands Pandoc-style inline footnotes (`^[text]`) into standard labelled
@@ -854,12 +930,13 @@ fn protect_toc(markdown: &str) -> String {
 }
 
 /// Collects headings for a `[TOC]` block.
-fn collect_headings(blocks: &[Block]) -> Vec<(u8, String)> {
+fn collect_headings(blocks: &[Block]) -> Vec<(u8, String, String)> {
     let mut out = Vec::new();
-    fn visit(blocks: &[Block], out: &mut Vec<(u8, String)>) {
+    fn visit(blocks: &[Block], out: &mut Vec<(u8, String, String)>) {
         for block in blocks {
-            if let Block::Heading { level, inlines } = block {
-                out.push((*level, inlines.iter().map(|i| i.plain_text()).collect()));
+            if let Block::Heading { level, inlines, id } = block {
+                let text = inlines.iter().map(|i| i.plain_text()).collect();
+                out.push((*level, text, id.clone()));
             } else if let Some(inner) = block.nested_blocks() {
                 visit(inner, out);
             }
@@ -869,7 +946,7 @@ fn collect_headings(blocks: &[Block]) -> Vec<(u8, String)> {
     out
 }
 
-fn fill_toc(blocks: &mut [Block], headings: &[(u8, String)]) {
+fn fill_toc(blocks: &mut [Block], headings: &[(u8, String, String)]) {
     for block in blocks {
         if let Block::Toc(entries) = block {
             *entries = headings.to_vec();
@@ -891,6 +968,16 @@ fn fill_toc(blocks: &mut [Block], headings: &[(u8, String)]) {
 /// passes over the source or the block tree. The parser is deliberately total
 /// (no panics on exotic input) and guarantees progress (see the module docs).
 pub fn parse(md: &str) -> Document {
+    let mut doc = parse_fragment(md);
+    assign_heading_ids(&mut doc.blocks, &mut HashMap::new());
+    let headings = collect_headings(&doc.blocks);
+    fill_toc(&mut doc.blocks, &headings);
+    doc
+}
+
+/// Everything except heading ids and `[TOC]`, which need the whole document.
+/// Used directly for the bodies of `<details>` and fenced divs.
+fn parse_fragment(md: &str) -> Document {
     let md = md.replace("\r\n", "\n");
     let opts = parser_options();
     let (front_matter, content) = extract_front_matter(&md);
@@ -916,8 +1003,6 @@ pub fn parse(md: &str) -> Document {
         metadata: front_matter,
     };
     let mut blocks = w.document();
-    let headings = collect_headings(&blocks);
-    fill_toc(&mut blocks, &headings);
     postprocess_blocks(&mut blocks);
     for f in w.footnotes.values_mut() {
         postprocess_blocks(f);
@@ -931,7 +1016,10 @@ pub fn parse(md: &str) -> Document {
     let title = blocks
         .iter()
         .find_map(|b| {
-            if let Block::Heading { level: 1, inlines } = b {
+            if let Block::Heading {
+                level: 1, inlines, ..
+            } = b
+            {
                 let t: String = inlines.iter().map(|i| i.plain_text()).collect();
                 let t = t.trim().to_string();
                 if t.is_empty() { None } else { Some(t) }
@@ -1553,12 +1641,6 @@ fn protect_inline_math(md: &str) -> String {
     out
 }
 
-/// True if `line` starts a fenced code block (``` or ~~~) and returns the
-/// fence marker and its length.
-pub(crate) fn fence_marker_for_export(line: &str) -> Option<(char, usize)> {
-    fence_marker(line).map(|(c, n, _)| (c, n))
-}
-
 /// Parses a fence line into its character, run length and info string.
 fn fence_marker(line: &str) -> Option<(char, usize, &str)> {
     let trimmed = line.trim_start();
@@ -1949,10 +2031,11 @@ impl Walker {
             }
             Tag::Heading { level, .. } => {
                 let mut inlines = self.parse_inlines(Some(TagEnd::Heading(level)));
-                strip_heading_attributes(&mut inlines);
+                let id = strip_heading_attributes(&mut inlines);
                 Some(Block::Heading {
                     level: level as u8,
                     inlines,
+                    id,
                 })
             }
             Tag::CodeBlock(kind) => Some(self.code_block(kind)),
@@ -2119,7 +2202,7 @@ impl Walker {
     /// Parses the body of a sentinel block as its own document. Footnote
     /// definitions inside the body belong to the enclosing document.
     fn parse_nested(&mut self, body: &str) -> Vec<Block> {
-        let nested = parse(body);
+        let nested = parse_fragment(body);
         for (label, blocks) in nested.footnotes {
             self.footnotes.entry(label).or_default().extend(blocks);
         }
@@ -2895,7 +2978,11 @@ fn convert_html_block_tag(
     if let Some(level) = heading_level(name) {
         let inlines = parse_inline_fragment(&tag.inner_html(parser));
         if !inlines.is_empty() {
-            out.push(Block::Heading { level, inlines });
+            out.push(Block::Heading {
+                level,
+                inlines,
+                id: String::new(),
+            });
         }
         return;
     }
@@ -3904,9 +3991,20 @@ fn apply_callout(block: &mut Block) {
     let Some(close) = trimmed.find(']') else {
         return;
     };
-    let Some(marker_kind) = AlertKind::from_marker(&trimmed[2..close]) else {
+    let marker = trimmed[2..close].trim();
+    let known = AlertKind::from_marker(marker);
+    if known.is_none() && (marker.is_empty() || !marker.chars().all(|c| c.is_alphanumeric())) {
         return;
-    };
+    }
+    // Like Obsidian, show an unknown type as a note titled with its name.
+    let marker_kind = known.unwrap_or(AlertKind::Note);
+    let mut letters = marker.chars();
+    let type_name: String = letters
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(letters.flat_map(char::to_lowercase))
+        .collect();
     let mut rest = trimmed[close + 1..].trim_start();
     let mut folded = None;
     if let Some(stripped) = rest.strip_prefix('-') {
@@ -3940,6 +4038,8 @@ fn apply_callout(block: &mut Block) {
     *kind = Some(marker_kind);
     if !custom.is_empty() {
         *title = Some(custom);
+    } else if known.is_none() {
+        *title = Some(type_name);
     }
     *fold = folded;
 }
@@ -4139,7 +4239,7 @@ mod tests {
         };
         assert!(matches!(
             &blocks[0],
-            Block::Heading { level: 2, inlines } if matches!(inlines.first(), Some(Inline::Text(t)) if t == "Title & more")
+            Block::Heading { level: 2, inlines, .. } if matches!(inlines.first(), Some(Inline::Text(t)) if t == "Title & more")
         ));
         assert!(matches!(
             &blocks[1],
@@ -4856,8 +4956,51 @@ mod extended_tests {
         };
         assert_eq!(
             entries,
-            &vec![(1, "One".to_string()), (2, "Two".to_string())]
+            &vec![
+                (1, "One".to_string(), "one".to_string()),
+                (2, "Two".to_string(), "two".to_string())
+            ]
         );
+    }
+
+    /// Slugs follow GitHub, repeated headings are numbered, and explicit ids
+    /// win. Headings inside containers lead to the container.
+    #[test]
+    fn anchors_lead_to_their_heading() {
+        let doc = parse(
+            "# Über uns: *Team* & Co.\n\ntext\n\n## Ziel\n\n## Ziel\n\n## Custom {#my-id}\n\n\
+             <details><summary>s</summary>\n\n### Inner\n\n</details>\n",
+        );
+        assert_eq!(doc.anchor_line("über-uns-team--co"), Some(1));
+        assert_eq!(doc.anchor_line("%C3%BCber-uns-team--co"), Some(1));
+        assert_eq!(doc.anchor_line("ziel"), Some(5));
+        assert_eq!(doc.anchor_line("ziel-1"), Some(7));
+        assert_eq!(doc.anchor_line("Ziel"), Some(5));
+        assert_eq!(doc.anchor_line("my-id"), Some(9));
+        assert_eq!(doc.anchor_line("inner"), Some(11));
+        assert_eq!(doc.anchor_line("top"), Some(1));
+        assert_eq!(doc.anchor_line("missing"), None);
+    }
+
+    /// A slug that collides with a numbered one must still be unique.
+    #[test]
+    fn heading_ids_are_unique() {
+        let doc = parse("# a\n\n# a-1\n\n# a\n\n# a\n");
+        let ids: std::collections::HashSet<_> = collect_headings(&doc.blocks)
+            .into_iter()
+            .map(|(_, _, id)| id)
+            .collect();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+    }
+
+    #[test]
+    fn unknown_callout_types_are_notes_with_their_name() {
+        let doc = parse("> [!Éclair]\n> Body\n");
+        assert!(matches!(
+            &doc.blocks[0],
+            Block::BlockQuote { kind: Some(AlertKind::Note), title: Some(title), .. }
+                if title == "Éclair"
+        ));
     }
 
     #[test]

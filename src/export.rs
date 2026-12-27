@@ -290,7 +290,10 @@ pub fn weasyprint_path() -> Option<PathBuf> {
 /// Runs `program html pdf`. A spawn failure names the program; a non-zero
 /// exit returns WeasyPrint's stderr.
 fn run_weasyprint(program: &Path, html: &Path, pdf: &Path) -> Result<(), String> {
-    let output = std::process::Command::new(program)
+    let output = crate::system::console_command(program)
+        // Without this, WeasyPrint ignores `<img width="…">`, and formulas and
+        // diagrams come out at their full pixel size.
+        .arg("--presentational-hints")
         .arg(html)
         .arg(pdf)
         .output()

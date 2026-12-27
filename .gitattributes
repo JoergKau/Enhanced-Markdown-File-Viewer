@@ -1,0 +1,6 @@
+# Keep LF in every checkout: the shell scripts do not run with CRLF.
+* text=auto eol=lf
+
+*.png  binary
+*.icns binary
+*.ico  binary
